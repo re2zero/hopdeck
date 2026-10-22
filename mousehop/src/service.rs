@@ -18,9 +18,9 @@ use input_event::{ClipboardEvent, Event as InputEvent};
 use local_channel::mpsc::{Receiver, channel};
 use log;
 use mousehop_ipc::{
-    AppIdent, AsyncFrontendListener, ClientHandle, ConnectionMode, FrontendEvent, FrontendRequest,
-    HostKind, IncomingPeerConfig, IpcError, IpcListenerCreationError, Position, RemoteHostState,
-    Status,
+    AppIdent, AsyncFrontendListener, ClientHandle, ConnectMode, ConnectionMode, DEFAULT_PORT,
+    FrontendEvent, FrontendRequest, HostKind, IncomingPeerConfig, IpcError,
+    IpcListenerCreationError, Position, RemoteHostState, Status,
 };
 use mousehop_proto::ProtoEvent;
 use std::{
@@ -145,6 +145,9 @@ pub struct Service {
     /// substantially-faster candidate beat the active path, gating the
     /// `Fastest`-mode auto-upgrade so noise can't trigger a switch.
     fastest_streak: HashMap<ClientHandle, u8>,
+    /// Reverse-mode clients kicked by activation but not yet served by
+    /// the periodic dial tick; drained by [`Self::on_reverse_dial_tick`].
+    pending_reverse_kicks: Vec<ClientHandle>,
 }
 
 /// Consecutive probe observations a faster candidate must win before
@@ -226,11 +229,25 @@ impl Service {
         let listener =
             MousehopListener::new(config.port(), cert.clone(), authorized_keys.clone()).await?;
         let primary_cache: PrimaryCache = Default::default();
-        let conn =
-            MousehopConnection::new(cert.clone(), client_manager.clone(), primary_cache.clone());
 
-        // input capture + emulation
+        // input capture + emulation. Emulation is wired before the
+        // connection layer: reverse-dialed transports travel from the
+        // dialer to the listener through the emulation request channel.
         let capture_backend = config.capture_backend().map(|b| b.into());
+        let emulation_backend = config.emulation_backend().map(|b| b.into());
+        let emulation = Emulation::new(emulation_backend, listener);
+        let conn = MousehopConnection::new(
+            cert.clone(),
+            client_manager.clone(),
+            primary_cache.clone(),
+            Some(emulation.adopt_channel()),
+        );
+
+        // Push the persisted authorized-peers table into the receive
+        // pipeline so per-peer post-processing is applied from the
+        // first incoming packet.
+        emulation.set_incoming_peers(authorized_keys.read().expect("lock").clone());
+
         let conn_for_service = conn.sender_clone();
         let capture = Capture::new(
             capture_backend,
@@ -238,12 +255,6 @@ impl Service {
             config.release_bind(),
             config.release_threshold_px(),
         );
-        let emulation_backend = config.emulation_backend().map(|b| b.into());
-        let emulation = Emulation::new(emulation_backend, listener);
-        // Push the persisted authorized-peers table into the receive
-        // pipeline so per-peer post-processing is applied from the
-        // first incoming packet.
-        emulation.set_incoming_peers(authorized_keys.read().expect("lock").clone());
 
         // create dns resolver
         let resolver = DnsResolver::new()?;
@@ -320,6 +331,7 @@ impl Service {
             recent_forwarded: HashMap::new(),
             clipboard_suppression,
             fastest_streak: HashMap::new(),
+            pending_reverse_kicks: Vec::new(),
         };
         Ok(service)
     }
@@ -350,6 +362,11 @@ impl Service {
         // already published once at startup
         discovery_refresh_tick.tick().await;
 
+        // Reverse-mode tunnel keepalive: pings establish / maintain the
+        // session this (controlled) machine dials out to its controller.
+        let mut reverse_dial_tick = tokio::time::interval(Duration::from_secs(5));
+        reverse_dial_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
         loop {
             tokio::select! {
                 request = self.frontend_listener.next() => self.handle_frontend_request(request).await,
@@ -363,6 +380,7 @@ impl Service {
                 }
                 _ = self.config.changed() => self.handle_config_change().await,
                 _ = discovery_refresh_tick.tick() => self.on_discovery_refresh().await,
+                _ = reverse_dial_tick.tick() => self.on_reverse_dial_tick().await,
                 event = recv_clipboard(&mut self.clipboard_monitor) => {
                     self.handle_local_clipboard_event(event).await;
                 }
@@ -516,6 +534,17 @@ impl Service {
                     self.conn.reset_handle(handle).await;
                     self.broadcast_client(handle);
                     self.save_config().await;
+                }
+            }
+            FrontendRequest::UpdateConnectMode(handle, connect_mode) => {
+                if self.client_manager.set_connect_mode(handle, connect_mode) {
+                    self.broadcast_client(handle);
+                    self.save_config().await;
+                    if connect_mode == ConnectMode::Reverse {
+                        // Establish the tunnel on the next loop pass rather
+                        // than waiting for the dial tick.
+                        self.pending_reverse_kicks.push(handle);
+                    }
                 }
             }
             FrontendRequest::SetNetworkLock(handle, ip) => {
@@ -701,6 +730,7 @@ impl Service {
                 active: s.active,
                 enter_hook: c.cmd,
                 mode: c.mode,
+                connect_mode: c.connect_mode,
                 network_locks: c.network_locks,
                 clipboard_send: c.clipboard_send,
                 command_as_ctrl: c.command_as_ctrl,
@@ -832,6 +862,7 @@ impl Service {
                     recovery.addr = addr;
                 }
                 self.notify_frontend(FrontendEvent::DeviceConnected { addr, fingerprint });
+                self.maybe_adopt_reverse_session(addr, session).await;
             }
             EmulationEvent::PeerHello { addr, commit } => {
                 // Map the peer's source addr back to its client handle
@@ -1142,6 +1173,70 @@ impl Service {
         self.refresh_network().await;
     }
 
+    /// Keep the tunnel alive for reverse-mode clients: while such a
+    /// client is active, send a ping every tick. On an established
+    /// session it is the ordinary heartbeat; with no session it is what
+    /// triggers the lazy dial inside `MousehopConnection::send` — the
+    /// one-way-network path where this (controlled) machine must dial
+    /// out because the controller cannot reach it inbound. Activation
+    /// kicks land in `pending_reverse_kicks` and are served here.
+    async fn on_reverse_dial_tick(&mut self) {
+        let mut kicks = std::mem::take(&mut self.pending_reverse_kicks);
+        kicks.extend(self.client_manager.active_clients());
+        for handle in kicks {
+            if self.client_manager.connect_mode(handle) != ConnectMode::Reverse {
+                continue;
+            }
+            if let Err(e) = self.conn.send(ProtoEvent::Ping, handle).await {
+                log::debug!("reverse dial to client {handle} still pending: {e}");
+            }
+        }
+    }
+
+    /// Controller half of reverse-connect: an inbound DTLS session
+    /// whose source matches a Reverse-mode client is that client's
+    /// transport *to us* — take it away from the emulation side and
+    /// install it as the capture send path, so input flows out over
+    /// the tunnel the client dialed. Skipped when
+    ///  - the session's source address is one of the client's
+    ///    configured dial targets (the echo of our own reverse dial,
+    ///    which that client already adopted listener-side), or
+    ///  - the client already has a live transport (adoption fills a
+    ///    void; it never competes with an established session).
+    async fn maybe_adopt_reverse_session(&mut self, addr: SocketAddr, session: ListenerSession) {
+        let Some(handle) = self.client_manager.get_client(addr) else {
+            return;
+        };
+        if self.client_manager.connect_mode(handle) != ConnectMode::Reverse {
+            return;
+        }
+        let port = self.client_manager.get_port(handle).unwrap_or(DEFAULT_PORT);
+        let is_dial_echo = self
+            .client_manager
+            .get_ips(handle)
+            .unwrap_or_default()
+            .iter()
+            .any(|&ip| SocketAddr::new(ip, port) == addr);
+        if is_dial_echo {
+            log::debug!(
+                "inbound session {session} from {addr} echoes client {handle}'s own reverse dial; \
+                 leaving it emulation-side"
+            );
+            return;
+        }
+        if self.client_manager.active_addr(handle).is_some() {
+            log::debug!(
+                "skipping reverse adoption from {addr}: client {handle} already has a transport"
+            );
+            return;
+        }
+        let Some(conn) = self.emulation.take_conn(addr, session).await else {
+            log::debug!("reverse adoption of session {session} from {addr}: already gone");
+            return;
+        };
+        self.conn.adopt_inbound(handle, conn, addr).await;
+    }
+
     /// Recompute the current-network fingerprint. On change, re-resolve
     /// every client's active lock and re-dial those whose lock moved so
     /// the new network's pin (or its absence) takes effect at once.
@@ -1370,6 +1465,10 @@ impl Service {
                 crossing_modifier,
             );
             self.broadcast_client(handle);
+            if self.client_manager.connect_mode(handle) == ConnectMode::Reverse {
+                // Dial out immediately instead of waiting up to a tick.
+                self.pending_reverse_kicks.push(handle);
+            }
             log::info!("activated client {handle} ({pos})");
         }
     }
