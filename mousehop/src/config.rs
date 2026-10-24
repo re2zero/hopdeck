@@ -83,6 +83,14 @@ struct ConfigToml {
     cert_path: Option<PathBuf>,
     clients: Option<Vec<TomlClient>>,
     authorized_fingerprints: Option<HashMap<String, IncomingPeerConfig>>,
+    /// Access password for inbound sessions. When set, peers whose
+    /// fingerprint is not in `authorized_fingerprints` may complete the DTLS
+    /// handshake but must answer a protocol-level challenge with
+    /// `SHA-256(salt || nonce || password)` before the session is admitted;
+    /// authorized fingerprints never see the challenge. The password is
+    /// held in plain text (v1 simplification — it never crosses the wire,
+    /// but protect the config file).
+    access_password: Option<String>,
     /// Per-OS clipboard suppression lists. Each host machine reads
     /// and writes only its own OS's slot; the rest round-trip
     /// untouched so a single config can be shared across machines.
@@ -583,6 +591,14 @@ impl Config {
             .unwrap_or_default()
     }
 
+    /// access password for inbound sessions (`None` = password auth off).
+    /// Stored in plain text by design (v1); it never crosses the wire.
+    pub fn access_password(&self) -> Option<String> {
+        self.config_toml
+            .as_ref()
+            .and_then(|c| c.access_password.clone())
+    }
+
     /// path to certificate
     pub fn cert_path(&self) -> &Path {
         &self.cert_path
@@ -600,6 +616,19 @@ impl Config {
         self.args
             .emulation_backend
             .or(self.config_toml.as_ref().and_then(|c| c.emulation_backend))
+    }
+
+    /// the CLI `--emulation-backend` override, if any. When set it wins
+    /// over config.toml, so a frontend backend switch is refused.
+    pub fn emulation_backend_override(&self) -> Option<EmulationBackend> {
+        self.args.emulation_backend
+    }
+
+    /// Persist the input-emulation backend selection (`None` = automatic
+    /// probing). The CLI override, when present, keeps precedence.
+    pub fn set_emulation_backend(&mut self, backend: Option<EmulationBackend>) {
+        let toml = self.config_toml.get_or_insert_with(Default::default);
+        toml.emulation_backend = backend;
     }
 
     /// the port to use (initially)

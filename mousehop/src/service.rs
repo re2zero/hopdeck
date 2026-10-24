@@ -1,7 +1,7 @@
 use crate::{
     capture::{Capture, CaptureType, ICaptureEvent},
     client::ClientManager,
-    config::{Config, ConfigClient},
+    config::{Config, ConfigClient, EmulationBackend},
     connect::MousehopConnection,
     crypto,
     discovery::{Discovery, DiscoveryEvent, PrimaryCache},
@@ -18,8 +18,8 @@ use input_event::{ClipboardEvent, Event as InputEvent};
 use local_channel::mpsc::{Receiver, channel};
 use log;
 use mousehop_ipc::{
-    AppIdent, AsyncFrontendListener, ClientHandle, ConnectMode, ConnectionMode, DEFAULT_PORT,
-    FrontendEvent, FrontendRequest, HostKind, IncomingPeerConfig, IpcError,
+    AppIdent, AsyncFrontendListener, ClientConfig, ClientHandle, ConnectMode, ConnectionMode,
+    DEFAULT_PORT, FrontendEvent, FrontendRequest, HostKind, IncomingPeerConfig, IpcError,
     IpcListenerCreationError, Position, RemoteHostState, Status,
 };
 use mousehop_proto::ProtoEvent;
@@ -78,6 +78,9 @@ pub struct Service {
     frontend_listener: AsyncFrontendListener,
     /// authorized public key sha256 fingerprints
     authorized_keys: Arc<RwLock<HashMap<String, IncomingPeerConfig>>>,
+    /// Access password shared with the listener's auth gate; refreshed
+    /// from config on every config reload.
+    access_password: Arc<RwLock<Option<String>>>,
     /// Shared mDNS browse cache. Used at DTLS-accept time to
     /// reverse-lookup the connecting peer's IP back to the system
     /// hostname they advertise via Bonjour, so the GUI can show a
@@ -222,12 +225,18 @@ impl Service {
         let frontend_listener = AsyncFrontendListener::new().await?;
 
         let authorized_keys = Arc::new(RwLock::new(config.authorized_fingerprints()));
+        let access_password = Arc::new(RwLock::new(config.access_password()));
         // listener + connection. The primary-IP cache is owned by
         // the dialer side so its references survive Discovery
         // toggles; Discovery writes peer hints into it as browse
         // events arrive.
-        let listener =
-            MousehopListener::new(config.port(), cert.clone(), authorized_keys.clone()).await?;
+        let listener = MousehopListener::new(
+            config.port(),
+            cert.clone(),
+            authorized_keys.clone(),
+            access_password.clone(),
+        )
+        .await?;
         let primary_cache: PrimaryCache = Default::default();
 
         // input capture + emulation. Emulation is wired before the
@@ -311,6 +320,7 @@ impl Service {
             resolver,
             latency,
             authorized_keys,
+            access_password,
             primary_cache,
             public_key_fingerprint,
             client_manager,
@@ -367,6 +377,15 @@ impl Service {
         let mut reverse_dial_tick = tokio::time::interval(Duration::from_secs(5));
         reverse_dial_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+        // Frontend state sync: the connect-side mutators (`set_alive`,
+        // `set_peer_commit`, latency samples) change client state with
+        // no event reaching the service — their relay lives in the
+        // capture loop, which is dead whenever no capture backend is
+        // available. Poll the dirty flag and re-broadcast changed
+        // clients so frontends never freeze on a stale snapshot.
+        let mut frontend_sync_tick = tokio::time::interval(Duration::from_secs(2));
+        frontend_sync_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
         loop {
             tokio::select! {
                 request = self.frontend_listener.next() => self.handle_frontend_request(request).await,
@@ -381,6 +400,7 @@ impl Service {
                 _ = self.config.changed() => self.handle_config_change().await,
                 _ = discovery_refresh_tick.tick() => self.on_discovery_refresh().await,
                 _ = reverse_dial_tick.tick() => self.on_reverse_dial_tick().await,
+                _ = frontend_sync_tick.tick() => self.on_frontend_sync_tick(),
                 event = recv_clipboard(&mut self.clipboard_monitor) => {
                     self.handle_local_clipboard_event(event).await;
                 }
@@ -418,9 +438,16 @@ impl Service {
                 self.add_authorized_key(desc, fp);
                 self.save_config().await;
             }
+            FrontendRequest::SubmitAccessPassword { addr, password } => {
+                self.conn.submit_access_password(addr, password);
+            }
             FrontendRequest::ChangePort(port) => self.change_port(port),
             FrontendRequest::Create => {
                 self.add_client();
+                self.save_config().await;
+            }
+            FrontendRequest::ConnectTo(ip, port) => {
+                self.connect_to(ip, port).await;
                 self.save_config().await;
             }
             FrontendRequest::Delete(handle) => {
@@ -517,6 +544,9 @@ impl Service {
                     self.broadcast_client(handle);
                     self.save_config().await;
                 }
+            }
+            FrontendRequest::SetEmulationBackend(name) => {
+                self.apply_emulation_backend(name).await;
             }
             FrontendRequest::SetConnectionMode(handle, mode) => {
                 // Resolve the live network first: the user is acting on a
@@ -660,7 +690,56 @@ impl Service {
         // No need to push to InputEmulation — last_addr/last_hostname
         // are display-only; per-pair scroll/sensitivity is unaffected.
         self.notify_frontend(FrontendEvent::AuthorizedUpdated(snapshot));
+        self.backfill_peer_fingerprints();
         self.save_config().await;
+    }
+
+    /// Link authorized-peer entries to configured clients whose
+    /// `peer_fingerprint` is still unset. The live association is
+    /// written by `Connected`, but that event can land before the
+    /// matching client exists (the peer dials in first, the user adds
+    /// the device afterwards) or while the client is inactive —
+    /// `ClientManager::get_client` only matches active clients. The
+    /// authorized entry's persisted `last_addr`, and its mDNS
+    /// hostname mapped through the discovery cache, survive both
+    /// orderings. Idempotent: unchanged clients are not re-broadcast.
+    fn backfill_peer_fingerprints(&mut self) {
+        let keys = self.authorized_keys.read().expect("lock").clone();
+        if keys.is_empty() {
+            return;
+        }
+        for (handle, config, state) in self.client_manager.get_client_states() {
+            if state.peer_fingerprint.is_some() {
+                continue;
+            }
+            let known_peer_ip = |peer: &IncomingPeerConfig| {
+                let by_addr = peer
+                    .last_addr
+                    .as_deref()
+                    .and_then(|addr| addr.parse::<IpAddr>().ok());
+                let by_hostname = peer
+                    .last_hostname
+                    .as_deref()
+                    .and_then(|host| self.primary_cache.borrow().get(host).copied());
+                [by_addr, by_hostname]
+                    .into_iter()
+                    .flatten()
+                    .any(|ip| config.fix_ips.contains(&ip) || state.ips.contains(&ip))
+            };
+            let fingerprint = keys
+                .iter()
+                .find(|(_, peer)| known_peer_ip(peer))
+                .map(|(fp, _)| fp.clone());
+            let Some(fingerprint) = fingerprint else {
+                continue;
+            };
+            if self
+                .client_manager
+                .set_peer_fingerprint(handle, Some(fingerprint))
+            {
+                self.broadcast_client(handle);
+            }
+        }
     }
 
     fn lookup_hostname_for_ip(&self, target: std::net::IpAddr) -> Option<String> {
@@ -770,6 +849,7 @@ impl Service {
             .write()
             .unwrap()
             .clone_from(&authorized_keys);
+        *self.access_password.write().unwrap() = self.config.access_password();
         self.emulation.set_incoming_peers(authorized_keys);
         self.sync_frontend();
     }
@@ -860,6 +940,16 @@ impl Service {
                 self.update_incoming_peer_address(addr, &fingerprint).await;
                 if let Some(recovery) = self.remote_host_states.get_mut(&fingerprint) {
                     recovery.addr = addr;
+                }
+                // Link the inbound session back to the configured
+                // client so frontends can show its trust state inline.
+                if let Some(handle) = self.client_manager.get_client(addr) {
+                    if self
+                        .client_manager
+                        .set_peer_fingerprint(handle, Some(fingerprint.clone()))
+                    {
+                        self.broadcast_client(handle);
+                    }
                 }
                 self.notify_frontend(FrontendEvent::DeviceConnected { addr, fingerprint });
                 self.maybe_adopt_reverse_session(addr, session).await;
@@ -1049,6 +1139,10 @@ impl Service {
             ICaptureEvent::PeerCommitUpdated(handle) => {
                 self.broadcast_client(handle);
             }
+            ICaptureEvent::PasswordRequired(addr) => {
+                log::info!("peer {addr} requires the access password; prompting frontend");
+                self.notify_frontend(FrontendEvent::PasswordRequired { addr });
+            }
         }
     }
 
@@ -1193,6 +1287,25 @@ impl Service {
         }
     }
 
+    /// Re-broadcast every registered client when the connect side
+    /// mutated state silently (Pong liveness, Hello commit, latency
+    /// samples — see `ClientManager::take_client_states_dirty`).
+    /// Idempotent snapshots: frontends dedupe by content.
+    fn on_frontend_sync_tick(&mut self) {
+        if !self.client_manager.take_client_states_dirty() {
+            return;
+        }
+        let handles: Vec<ClientHandle> = self
+            .client_manager
+            .get_client_states()
+            .into_iter()
+            .map(|(handle, _, _)| handle)
+            .collect();
+        for handle in handles {
+            self.broadcast_client(handle);
+        }
+    }
+
     /// Controller half of reverse-connect: an inbound DTLS session
     /// whose source matches a Reverse-mode client is that client's
     /// transport *to us* — take it away from the emulation side and
@@ -1258,9 +1371,58 @@ impl Service {
         }
     }
 
+    /// Hot-swap the input-emulation backend from a frontend request.
+    /// `name` is the config spelling (`"x11"`, `"usbip"`, …) or `None`
+    /// for automatic probing. Refused while a CLI `--emulation-backend`
+    /// override is in effect — it would silently win over the persisted
+    /// value. The frontend echo always carries the effective value; a
+    /// backend that fails to come up surfaces through the usual
+    /// `EmulationDisabled` status event.
+    async fn apply_emulation_backend(&mut self, name: Option<String>) {
+        let echo = |this: &mut Self| {
+            this.notify_frontend(FrontendEvent::EmulationBackend(
+                this.config.emulation_backend().map(|b| b.to_string()),
+            ));
+        };
+        let parse = |name: &str| -> Result<EmulationBackend, String> {
+            serde_json::from_value(serde_json::Value::String(name.to_owned()))
+                .map_err(|error| format!("unknown emulation backend {name:?}: {error}"))
+        };
+        let parsed = match name.as_deref().map(parse).transpose() {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                log::warn!("rejected emulation backend switch: {error}");
+                echo(self);
+                return;
+            }
+        };
+        if self.config.emulation_backend_override().is_some() {
+            log::warn!(
+                "emulation backend switch ignored: --emulation-backend override is in effect"
+            );
+            echo(self);
+            return;
+        }
+        log::info!(
+            "switching emulation backend → {}",
+            parsed.as_ref().map_or("auto".to_owned(), |b| b.to_string())
+        );
+        self.emulation.switch_backend(parsed.map(Into::into));
+        self.config.set_emulation_backend(parsed);
+        self.save_config().await;
+        echo(self);
+    }
+
     fn sync_frontend(&mut self) {
+        // Frontends connect after startup: reconcile any authorized
+        // peer recorded by a previous session against the clients
+        // loaded from config before the first enumeration.
+        self.backfill_peer_fingerprints();
         self.enumerate();
         self.notify_frontend(FrontendEvent::EmulationStatus(self.emulation_status));
+        self.notify_frontend(FrontendEvent::EmulationBackend(
+            self.config.emulation_backend().map(|b| b.to_string()),
+        ));
         self.notify_frontend(FrontendEvent::CaptureStatus(self.capture_status));
         self.notify_frontend(FrontendEvent::PortChanged(self.port, None));
         self.notify_frontend(FrontendEvent::PublicKeyFingerprint(
@@ -1397,6 +1559,7 @@ impl Service {
         let keys = self.authorized_keys.read().expect("lock").clone();
         self.emulation.set_incoming_peers(keys.clone());
         self.notify_frontend(FrontendEvent::AuthorizedUpdated(keys));
+        self.backfill_peer_fingerprints();
     }
 
     fn remove_authorized_key(&mut self, fp: String) {
@@ -1416,6 +1579,53 @@ impl Service {
         log::info!("added client {handle}");
         let (c, s) = self.client_manager.get_state(handle).unwrap();
         self.notify_frontend(FrontendEvent::Created(handle, c, s));
+        self.backfill_peer_fingerprints();
+    }
+
+    /// Console direct-connect (search box): reuse an existing client
+    /// that already lists `ip` among its candidates, otherwise create
+    /// one, then activate it and kick a dial right away — Direct mode
+    /// otherwise waits for the first lazy send, which would leave the
+    /// console staring at an offline row after an explicit connect.
+    /// Only one client may hold a screen position, so activating can
+    /// deactivate the previous occupant; frontends mirror that via the
+    /// resulting State events.
+    async fn connect_to(&mut self, ip: IpAddr, port: u16) {
+        let port = if port == 0 { DEFAULT_PORT } else { port };
+        let existing = self
+            .client_manager
+            .get_client_states()
+            .into_iter()
+            .find(|(_, c, s)| c.fix_ips.contains(&ip) || s.ips.contains(&ip));
+        let handle = match existing {
+            Some((handle, _, _)) => {
+                log::info!("connect-to {ip}:{port}: reusing existing client {handle}");
+                handle
+            }
+            None => {
+                let handle = self.client_manager.add_client();
+                self.client_manager.set_config(
+                    handle,
+                    ClientConfig {
+                        fix_ips: vec![ip],
+                        port,
+                        ..Default::default()
+                    },
+                );
+                self.client_manager.set_fix_ips(handle, vec![ip]);
+                let (c, s) = self.client_manager.get_state(handle).unwrap();
+                self.notify_frontend(FrontendEvent::Created(handle, c, s));
+                log::info!("connect-to {ip}:{port}: created client {handle}");
+                handle
+            }
+        };
+        self.backfill_peer_fingerprints();
+        self.activate_client(handle);
+        if let Err(e) = self.conn.send(ProtoEvent::Ping, handle).await {
+            // A failed dial leaves the client offline in the list; the
+            // retry backoff gates re-attempts, same as the lazy path.
+            log::debug!("connect-to {ip}:{port}: dial pending: {e}");
+        }
     }
 
     fn set_client_active(&mut self, handle: ClientHandle, active: bool) {
@@ -1501,6 +1711,10 @@ impl Service {
     fn update_fix_ips(&mut self, handle: ClientHandle, fix_ips: Vec<IpAddr>) {
         self.client_manager.set_fix_ips(handle, fix_ips);
         self.broadcast_client(handle);
+        // The edited-in address may be an authorized peer's last known
+        // address — link the trust record now rather than waiting for
+        // the next inbound session.
+        self.backfill_peer_fingerprints();
     }
 
     fn update_hostname(&mut self, handle: ClientHandle, hostname: Option<String>) {

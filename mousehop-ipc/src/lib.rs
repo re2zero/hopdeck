@@ -623,6 +623,13 @@ pub struct ClientState {
     /// that predates the Hello event. The frontend uses this to
     /// soft-warn on version mismatch.
     pub peer_commit: Option<[u8; 8]>,
+    /// TLS certificate fingerprint from the peer's most recent
+    /// inbound session, matched back to this configured client by
+    /// source address. Links an outgoing client entry to its record
+    /// in `authorized_fingerprints` so a frontend can show the trust
+    /// state inline. `None` until the first inbound connection.
+    #[serde(default)]
+    pub peer_fingerprint: Option<String>,
 }
 
 /// Receiver-side view of a remote host's input availability. `Locked` and
@@ -656,6 +663,10 @@ pub enum FrontendEvent {
     CaptureStatus(Status),
     /// emulation status
     EmulationStatus(Status),
+    /// the active input-emulation backend in its config spelling
+    /// (`"x11"`, `"usbip"`, …), or `None` for automatic probing.
+    /// Pushed on sync and after every accepted backend switch.
+    EmulationBackend(Option<String>),
     /// authorized public key fingerprints have been updated.
     /// The map's value carries each peer's per-pair receive-side
     /// post-processing preferences alongside its description.
@@ -684,6 +695,11 @@ pub enum FrontendEvent {
     },
     /// failed connection attempt (approval for fingerprint required)
     ConnectionAttempt { fingerprint: String },
+    /// The daemon dialed a peer that requires the access password and is
+    /// waiting for the answer. The frontend collects the password and
+    /// replies via [`FrontendRequest::SubmitAccessPassword`]; the daemon
+    /// holds it in memory only (never persisted). `addr` is the peer's IP.
+    PasswordRequired { addr: IpAddr },
     /// pixel threshold for the wall-press auto-release fallback.
     /// 0 means disabled.
     ReleaseThreshold(u32),
@@ -739,6 +755,13 @@ pub enum FrontendRequest {
     Activate(ClientHandle, bool),
     /// add a new client
     Create,
+    /// Direct-connect from the console search box: ensure a client
+    /// exists for `ip:port` (reusing one that already lists the
+    /// address among its candidates), activate it, and start dialing
+    /// immediately. The outcome reaches the frontend through the
+    /// usual `Created`/`State` events — an unreachable peer simply
+    /// stays offline in the list.
+    ConnectTo(IpAddr, u16),
     /// change the listen port (recreate udp listener)
     ChangePort(u16),
     /// remove a client
@@ -765,6 +788,10 @@ pub enum FrontendRequest {
     AuthorizeKey(String, String),
     /// remove fingerprint (fingerprint)
     RemoveAuthorizedKey(String),
+    /// Answer a pending [`FrontendEvent::PasswordRequired`] challenge on
+    /// the outbound connection toward `addr`. Held in memory only; a
+    /// rejected password is dropped so the next attempt prompts again.
+    SubmitAccessPassword { addr: IpAddr, password: String },
     /// change the hook command
     UpdateEnterHook(u64, Option<String>),
     /// save config file
@@ -796,6 +823,14 @@ pub enum FrontendRequest {
     /// Select the modifier family that gates crossing into an outgoing
     /// client.
     SetClientCrossingModifier(ClientHandle, CrossingModifier),
+    /// Switch this machine's input-emulation backend live: `Some`
+    /// names the backend in its config spelling (`"x11"`, `"usbip"`,
+    /// …), `None` restores automatic probing. The daemon tears down
+    /// the old backend (releasing held keys), creates the new one and
+    /// echoes [`FrontendEvent::EmulationBackend`]; the value persists
+    /// to config.toml unless a CLI `--emulation-backend` override is
+    /// in effect.
+    SetEmulationBackend(Option<String>),
     /// Set the base connection policy ([`ConnectionMode`]) for a
     /// client, and clear any explicit lock on the *current* network
     /// (so picking "Auto"/"Fastest" in the GUI releases a pin set
@@ -1011,6 +1046,24 @@ mod tests {
         assert!(peer.natural_scroll);
         assert_eq!(peer.mouse_sensitivity, 1.5);
         assert!(!peer.clipboard_receive);
+    }
+
+    #[test]
+    fn frontend_request_connect_to_wire_shape_is_pinned() {
+        // The request stream is line-delimited JSON with no handshake;
+        // the exact rendering matters because a daemon and frontends
+        // built from different revisions can meet on one socket.
+        use std::net::Ipv4Addr;
+        let request = FrontendRequest::ConnectTo(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)), 4356);
+        let json = serde_json::to_string(&request).unwrap();
+        assert_eq!(json, r#"{"ConnectTo":["192.168.1.10",4356]}"#);
+        match serde_json::from_str(&json).unwrap() {
+            FrontendRequest::ConnectTo(ip, port) => {
+                assert_eq!(ip.to_string(), "192.168.1.10");
+                assert_eq!(port, 4356);
+            }
+            other => panic!("wrong variant decoded: {other:?}"),
+        }
     }
 
     #[test]
