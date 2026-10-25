@@ -26,6 +26,7 @@ mousehop-cli = { workspace = true }
 mousehop-gtk = { workspace = true, optional = true }
 mousehop-ipc = { workspace = true }
 mousehop-proto = { workspace = true }
+mousehop-video = { workspace = true, optional = true }
 shadow-rs = { version = "1.2.0", features = ["metadata"] }
 
 toml = "0.8"
@@ -54,6 +55,9 @@ webrtc-dtls = { version = "0.12.0", features = ["pem"] }
 webrtc-util = "0.11.0"
 rustls = { version = "0.23.12", default-features = false, features = [
     "std",
+    "ring",
+] }
+tokio-rustls = { version = "0.26", default-features = false, features = [
     "ring",
 ] }
 rcgen = "0.13.1"
@@ -104,6 +108,12 @@ wlroots_emulation = ["input-emulation/wlroots"]
 x11_emulation = ["input-emulation/x11"]
 rdp_emulation = ["input-emulation/remote_desktop_portal"]
 usbip_emulation = ["input-emulation/usbip"]
+video = ["dep:mousehop-video"]
+# xdg-desktop-portal ScreenCast capture source for the video channel
+# (Linux only, via mousehop-video's `portal` feature). Out of default on
+# purpose: it drags in libpipewire and the picker dialog needs a real
+# desktop session anyway.
+video_portal = ["video", "mousehop-video/portal"]
 
 [package.metadata.bundle]
 name = "Mousehop"

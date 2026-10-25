@@ -22,5 +22,7 @@ pub mod macos_tcc_watch;
 mod network;
 pub mod panic_log;
 pub mod service;
+mod tunnel;
+mod video;
 #[cfg(windows)]
 pub mod windows_console;

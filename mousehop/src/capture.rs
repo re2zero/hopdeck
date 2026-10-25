@@ -68,6 +68,10 @@ pub(crate) enum ICaptureEvent {
     /// prompts the frontend, which replies via
     /// `FrontendRequest::SubmitAccessPassword`. `addr` is the peer's IP.
     PasswordRequired(std::net::IpAddr),
+    /// The controlling-side video channel changed (offer on file,
+    /// viewing toggled, session ended). Forwarded so Service mirrors
+    /// `FrontendEvent::VideoState` to the frontends.
+    VideoState(crate::video::VideoStateInfo),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,6 +113,11 @@ enum CaptureRequest {
     SetCommandAsCtrl(CaptureHandle, bool),
     /// Update the optional modifier gate for a client's next crossing.
     SetCrossingModifier(CaptureHandle, Option<CrossingModifier>),
+    /// Start/stop viewing a client's shared screen (M3a increment ④'s
+    /// frontend picture toggle). The video peer dials or tears down the
+    /// matching receive channel; the state change is echoed upward as
+    /// [`ICaptureEvent::VideoState`].
+    SetVideoView(CaptureHandle, bool),
 }
 
 impl Capture {
@@ -117,6 +126,7 @@ impl Capture {
         conn: MousehopConnection,
         release_bind: Vec<scancode::Linux>,
         release_threshold_px: u32,
+        video: crate::video::VideoPeer,
     ) -> Self {
         let (request_tx, request_rx) = channel();
         let (event_tx, event_rx) = channel();
@@ -145,6 +155,7 @@ impl Capture {
             modeling_disabled_for: None,
             next_handover_serial: 0,
             peer_capabilities: Default::default(),
+            video,
             peer_pressed_keys: Default::default(),
             #[cfg(target_os = "macos")]
             user_activity: Default::default(),
@@ -232,6 +243,12 @@ impl Capture {
         let _ = self
             .request_tx
             .send(CaptureRequest::SetCrossingModifier(handle, modifier));
+    }
+
+    pub(crate) fn set_video_view(&self, handle: CaptureHandle, view: bool) {
+        let _ = self
+            .request_tx
+            .send(CaptureRequest::SetVideoView(handle, view));
     }
 }
 
@@ -615,6 +632,9 @@ struct CaptureTask {
     next_handover_serial: u32,
     /// Capabilities learned from each exact outbound Hello/session.
     peer_capabilities: HashMap<(CaptureHandle, ConnectionSession), u32>,
+    /// Video channel receiver (M3a). Inert without the `video` feature —
+    /// `handle_proto` becomes a no-op stub call.
+    video: crate::video::VideoPeer,
     /// Logical keys that were successfully sent down to the active peer.
     /// Local capture state can run ahead of the wire during the Ack gate or a
     /// failed send, so release cleanup must use this wire-visible set.
@@ -944,6 +964,14 @@ impl CaptureTask {
         self.next_handover_serial
     }
 
+    /// Push the video channel's current mirror up to Service (offer on
+    /// file / viewing / geometry) after anything mutated it.
+    fn emit_video_state(&self) {
+        self.event_tx
+            .send(ICaptureEvent::VideoState(self.video.state()))
+            .expect("channel closed");
+    }
+
     async fn run(mut self) {
         loop {
             if let Err(e) = self.do_capture().await {
@@ -973,6 +1001,10 @@ impl CaptureTask {
                         }
                         CaptureRequest::SetCrossingModifier(handle, modifier) => {
                             self.set_crossing_modifier(handle, modifier);
+                        }
+                        CaptureRequest::SetVideoView(handle, view) => {
+                            self.video.set_view(handle, view);
+                            self.emit_video_state();
                         }
                     },
                     _ = self.cancellation_token.cancelled() => return,
@@ -1103,15 +1135,19 @@ impl CaptureTask {
                     None => return Ok(()),
                 },
                 connection_event = self.conn.recv() => {
-                    let (handle, session, event, peer_ip) = match connection_event {
+                    let (handle, session, event, peer_ip, peer_addr) = match connection_event {
                         MousehopConnectionEvent::Received { handle, session, event, addr, .. } => {
-                            (handle, session, event, Some(addr.ip()))
+                            let peer_addr = addr;
+                            (handle, session, event, Some(addr.ip()), Some(peer_addr))
                         }
                         MousehopConnectionEvent::Disconnected { handle, session } => {
                             self.peer_capabilities.remove(&(handle, session));
                             self.pending_leaves.retain(|_, pending| {
                                 pending.handle != handle || pending.session != session
                             });
+                            // The peer's video offer died with its session.
+                            self.video.peer_gone(handle, session);
+                            self.emit_video_state();
                             if self
                                 .modeling_disabled_for
                                 .is_some_and(|(peer, generation, _)| {
@@ -1137,6 +1173,11 @@ impl CaptureTask {
                                     | ProtoEvent::HostInputStateAck { .. }
                                     | ProtoEvent::HandoverLeave { .. }
                                     | ProtoEvent::HandoverLeaveAck { .. }
+                                    // Video offers ride session setup, which
+                                    // precedes activation; they must not be
+                                    // gated on the active client.
+                                    | ProtoEvent::VideoOffer { .. }
+                                    | ProtoEvent::VideoStop
                             )
                         {
                             // Capture events belong to the active client, but
@@ -1147,6 +1188,14 @@ impl CaptureTask {
                     }
 
                     match event {
+                        ProtoEvent::VideoOffer { .. } | ProtoEvent::VideoStop => {
+                            // v1 keeps a single video channel and the newest
+                            // offer wins; dialing is the frontend's view
+                            // toggle (increment ④), not automatic.
+                            let addr = peer_addr.expect("video events always carry an addr");
+                            self.video.handle_proto(handle, session, addr, &event);
+                            self.emit_video_state();
+                        }
                         ProtoEvent::Ack(serial) => {
                             let completed = self.state == State::WaitingForAck
                                 && self.active_client == Some(handle)
@@ -1467,6 +1516,10 @@ impl CaptureTask {
                                 .set_crossing_modifier(pos, self.crossing_modifier_at(pos))
                                 .await?;
                         }
+                    }
+                    CaptureRequest::SetVideoView(handle, view) => {
+                        self.video.set_view(handle, view);
+                        self.emit_video_state();
                     }
                 },
                 _ = self.cancellation_token.cancelled() => break,
@@ -2209,6 +2262,10 @@ mod command_ctrl_tests {
             modeling_disabled_for: None,
             next_handover_serial: 0,
             peer_capabilities: Default::default(),
+            video: crate::video::VideoPeer::new(
+                webrtc_dtls::crypto::Certificate::generate_self_signed(vec!["ignored".to_owned()])
+                    .expect("test certificate"),
+            ),
             peer_pressed_keys: Default::default(),
             #[cfg(target_os = "macos")]
             user_activity: Default::default(),

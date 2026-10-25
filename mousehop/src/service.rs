@@ -104,6 +104,18 @@ pub struct Service {
     incoming_conns: HashSet<SocketAddr>,
     /// map from capture handle to connection info
     incoming_conn_info: HashMap<ClientHandle, Incoming>,
+    /// Video channel sender (M3a). Inert unless the `video` feature is
+    /// compiled and `[video] enabled = true` — `offer()` returns `None`.
+    video: crate::video::VideoHost,
+    /// Last mirror the capture side reported for the controlling-side
+    /// video channel (offer on file / viewing / geometry). Broadcast as
+    /// `FrontendEvent::VideoState` on change and on `Sync`.
+    video_state: crate::video::VideoStateInfo,
+    /// Startup snapshot of per-client tunnel forwards. The ipc
+    /// `ClientConfig` doesn't carry them (no protocol change), so
+    /// `save_config` re-attaches them from here; entries are dropped when
+    /// the client is deleted. Editing forwards requires a daemon restart.
+    tunnel_forwards: HashMap<ClientHandle, (u16, Vec<crate::tunnel::ForwardSpec>)>,
     /// Retained peer lock-recovery states, keyed by authenticated certificate
     /// fingerprint so a reconnect on a new source port keeps the same identity.
     remote_host_states: HashMap<String, RemoteHostRecovery>,
@@ -213,8 +225,13 @@ fn record_remote_host_state(
 impl Service {
     pub async fn new(config: Config) -> Result<Self, ServiceError> {
         let client_manager = ClientManager::default();
+        let mut forward_specs: HashMap<ClientHandle, (u16, Vec<crate::tunnel::ForwardSpec>)> =
+            HashMap::new();
         for client in config.clients() {
-            client_manager.add_with_config(client);
+            let handle = client_manager.add_with_config(client.clone());
+            if !client.tunnel_forwards.is_empty() {
+                forward_specs.insert(handle, (client.tunnel_port, client.tunnel_forwards));
+            }
         }
 
         // load certificate
@@ -257,12 +274,49 @@ impl Service {
         // first incoming packet.
         emulation.set_incoming_peers(authorized_keys.read().expect("lock").clone());
 
+        // Reverse tunnel (M2c). The exit reads session liveness from the
+        // client manager (the reverse session lives in the connect side);
+        // forwarders dial independently and are gated by the exit's check.
+        if let Some(exit_config) = config.tunnel() {
+            crate::tunnel::spawn_exit(
+                exit_config,
+                cert.clone(),
+                authorized_keys.clone(),
+                client_manager.clone(),
+            );
+        }
+        for (handle, (tunnel_port, specs)) in &forward_specs {
+            crate::tunnel::spawn_forward(
+                client_manager.clone(),
+                *handle,
+                cert.clone(),
+                authorized_keys.clone(),
+                specs.clone(),
+                *tunnel_port,
+            );
+        }
+
+        // Video channel (M3a). Bound before the first input session can be
+        // announced; a bind failure logs and disables video, never fatal.
+        let video_config = config.video();
+        if video_config.enabled && !cfg!(feature = "video") {
+            log::warn!(
+                "config [video] enabled = true, but this binary was built without the \
+                 `video` feature — screen sharing disabled"
+            );
+        }
+        let video =
+            crate::video::VideoHost::spawn(cert.clone(), authorized_keys.clone(), video_config)
+                .await;
+        let video_peer = crate::video::VideoPeer::new(cert.clone());
+
         let conn_for_service = conn.sender_clone();
         let capture = Capture::new(
             capture_backend,
             conn,
             config.release_bind(),
             config.release_threshold_px(),
+            video_peer,
         );
 
         // create dns resolver
@@ -331,6 +385,9 @@ impl Service {
             emulation_status: Default::default(),
             incoming_conn_info: Default::default(),
             incoming_conns: Default::default(),
+            video,
+            video_state: Default::default(),
+            tunnel_forwards: forward_specs,
             remote_host_states: Default::default(),
             next_trigger_handle: 0,
             discovery,
@@ -611,6 +668,14 @@ impl Service {
                 let apps = frontmost_app::list_running_apps();
                 self.notify_frontend(FrontendEvent::RunningApps(apps));
             }
+            FrontendRequest::SetVideoView(handle, view) => {
+                // The capture state machine owns the video peer; the
+                // state change echoes back as `VideoState` and is
+                // broadcast from there. When no capture backend is
+                // running the request loop still processes it, so the
+                // toggle works without a capture backend too.
+                self.capture.set_video_view(handle, view);
+            }
         }
     }
 
@@ -798,23 +863,32 @@ impl Service {
     }
 
     async fn save_config(&mut self) {
-        let clients = self.client_manager.clients();
+        let clients = self.client_manager.get_client_states();
         let clients = clients
             .into_iter()
-            .map(|(c, s)| ConfigClient {
-                ips: HashSet::from_iter(c.fix_ips),
-                hostname: c.hostname,
-                port: c.port,
-                pos: c.pos,
-                active: s.active,
-                enter_hook: c.cmd,
-                mode: c.mode,
-                connect_mode: c.connect_mode,
-                network_locks: c.network_locks,
-                clipboard_send: c.clipboard_send,
-                command_as_ctrl: c.command_as_ctrl,
-                require_crossing_modifier: c.require_crossing_modifier,
-                crossing_modifier: c.crossing_modifier,
+            .map(|(handle, c, s)| {
+                let (tunnel_port, tunnel_forwards) = self
+                    .tunnel_forwards
+                    .get(&handle)
+                    .map(|(port, specs)| (*port, specs.clone()))
+                    .unwrap_or((crate::tunnel::DEFAULT_TUNNEL_PORT, Vec::new()));
+                ConfigClient {
+                    ips: HashSet::from_iter(c.fix_ips),
+                    hostname: c.hostname,
+                    port: c.port,
+                    pos: c.pos,
+                    active: s.active,
+                    enter_hook: c.cmd,
+                    mode: c.mode,
+                    connect_mode: c.connect_mode,
+                    network_locks: c.network_locks,
+                    clipboard_send: c.clipboard_send,
+                    command_as_ctrl: c.command_as_ctrl,
+                    require_crossing_modifier: c.require_crossing_modifier,
+                    crossing_modifier: c.crossing_modifier,
+                    tunnel_forwards,
+                    tunnel_port,
+                }
             })
             .collect();
         self.config.set_clients(clients);
@@ -897,6 +971,11 @@ impl Service {
                 if let Some(addr) = self.remove_incoming(addr, session) {
                     self.notify_frontend(FrontendEvent::IncomingDisconnected(addr));
                 }
+                // An input session died: stop streaming to whoever held the
+                // video channel. Coarse by design (any disconnect halts all
+                // sends) — the next `Connected` re-announces and the peer
+                // re-dials, and v1 keeps a single video session anyway.
+                self.video.halt();
             }
             EmulationEvent::PortChanged(port) => match port {
                 Ok(port) => {
@@ -953,6 +1032,21 @@ impl Service {
                 }
                 self.notify_frontend(FrontendEvent::DeviceConnected { addr, fingerprint });
                 self.maybe_adopt_reverse_session(addr, session).await;
+                // Video announce (M3a). Reverse-mode sessions offer no
+                // inbound path for the peer to dial our video port, so they
+                // stay silent — D34: v1 ships video for direct topology only.
+                if let Some(offer) = self.video.offer() {
+                    let reverse = self.client_manager.get_client(addr).is_some_and(|handle| {
+                        self.client_manager.connect_mode(handle) == ConnectMode::Reverse
+                    });
+                    if reverse {
+                        log::debug!(
+                            "video: skipping announce on reverse session {session} from {addr}"
+                        );
+                    } else {
+                        self.emulation.announce_video(addr, session, offer);
+                    }
+                }
             }
             EmulationEvent::PeerHello { addr, commit } => {
                 // Map the peer's source addr back to its client handle
@@ -1143,6 +1237,33 @@ impl Service {
                 log::info!("peer {addr} requires the access password; prompting frontend");
                 self.notify_frontend(FrontendEvent::PasswordRequired { addr });
             }
+            ICaptureEvent::VideoState(info) => {
+                if info != self.video_state {
+                    log::debug!(
+                        "video state: offer for {:?}, viewing={} ({}x{}@{}fps)",
+                        info.handle,
+                        info.viewing,
+                        info.width,
+                        info.height,
+                        info.max_fps
+                    );
+                    self.video_state = info.clone();
+                    self.notify_frontend(self.video_state_event());
+                }
+            }
+        }
+    }
+
+    /// Build the frontend event from the current mirror. Kept beside
+    /// `handle_capture_event` so the two stay field-for-field in sync.
+    fn video_state_event(&self) -> FrontendEvent {
+        FrontendEvent::VideoState {
+            handle: self.video_state.handle,
+            viewing: self.video_state.viewing,
+            available: self.video_state.available,
+            width: self.video_state.width,
+            height: self.video_state.height,
+            max_fps: self.video_state.max_fps,
         }
     }
 
@@ -1280,6 +1401,22 @@ impl Service {
         for handle in kicks {
             if self.client_manager.connect_mode(handle) != ConnectMode::Reverse {
                 continue;
+            }
+            // D31④: a reverse transport that died before/without a live
+            // adopted session looks alive forever — the ping below is a
+            // plain UDP write on the dead DTLS conn and succeeds silently,
+            // so the send path never errors and nothing else re-dials.
+            // Detect the zombie (active address installed, no live inbound
+            // session for it) and reset the handle so the ping re-dials
+            // instead of feeding a corpse.
+            if let Some(addr) = self.client_manager.active_addr(handle) {
+                if self.incoming_session(addr).is_none() {
+                    log::warn!(
+                        "reverse client {handle} keeps a transport at {addr} \
+                         with no live session — resetting so it re-dials"
+                    );
+                    self.conn.reset_handle(handle).await;
+                }
             }
             if let Err(e) = self.conn.send(ProtoEvent::Ping, handle).await {
                 log::debug!("reverse dial to client {handle} still pending: {e}");
@@ -1435,6 +1572,7 @@ impl Service {
         self.notify_frontend(FrontendEvent::MdnsDiscovery(self.config.mdns_discovery()));
         let keys = self.authorized_keys.read().expect("lock").clone();
         self.notify_frontend(FrontendEvent::AuthorizedUpdated(keys));
+        self.notify_frontend(self.video_state_event());
         let host_list = self.config.clipboard_suppression().host().clone();
         self.notify_frontend(FrontendEvent::SuppressedAppsUpdated(host_list));
         let recovery_events: Vec<_> = self
@@ -1697,6 +1835,9 @@ impl Service {
         // releases its emulation handle on connection close, and Capture gets
         // the matching terminal event before any replacement can dial.
         self.conn.reset_handle(handle).await;
+        // Same handle-reuse concern for the tunnel snapshot: drop it before
+        // the slot can be handed to another peer.
+        self.tunnel_forwards.remove(&handle);
         if self
             .client_manager
             .remove_client(handle)
