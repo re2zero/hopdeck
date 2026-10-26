@@ -1,5 +1,5 @@
 {
-  description = "Nix Flake for mousehop";
+  description = "Nix Flake for hopdeck";
   inputs = {
     nixpkgs.url = "github:nixos/nixpkgs/nixos-unstable";
     rust-overlay = {
@@ -83,11 +83,11 @@
                   };
                 }
               );
-          mousehop = pkgs.callPackage ./nix { rustPlatform = customRustPlatform; };
+          hopdeck = pkgs.callPackage ./nix { rustPlatform = customRustPlatform; };
         in
         {
-          default = mousehop;
-          inherit mousehop;
+          default = hopdeck;
+          inherit hopdeck;
         }
       );
       devShells = forEachPkgs (
@@ -99,14 +99,16 @@
               [
                 rustToolchain
                 pkg-config
-                gtk4
-                libadwaita
-                librsvg
               ]
               ++ lib.optionals pkgs.stdenv.isLinux [
                 libX11
                 libXtst
                 dbus
+                # GPUI (hopdeck-console) links the Wayland/X11 client
+                # libraries and loads Vulkan at runtime.
+                wayland
+                libxkbcommon
+                vulkan-loader
               ];
             env.RUST_SRC_PATH = "${rustToolchain}/lib/rustlib/src/rust/library";
           };
