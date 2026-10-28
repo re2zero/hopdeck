@@ -140,14 +140,14 @@ sudo cp path/to/hopdeck path/to/hopdeck-console /usr/local/bin/
 
 # install app icon
 sudo mkdir -p /usr/local/share/icons/hicolor/scalable/apps
-sudo cp apps/hopdeck/assets/com.hopdeck.HopDeck.svg /usr/local/share/icons/hicolor/scalable/apps
+sudo cp apps/hopdeck/assets/hopdeck.svg /usr/local/share/icons/hicolor/scalable/apps
 
 # update icon cache
 update-icon-caches /usr/local/share/icons/hicolor/
 
 # install desktop entry
 sudo mkdir -p /usr/local/share/applications
-sudo cp apps/hopdeck/com.hopdeck.HopDeck.desktop /usr/local/share/applications
+sudo cp apps/hopdeck/hopdeck.desktop /usr/local/share/applications
 
 # when using firewalld: install firewall rule
 sudo cp firewall/hopdeck.xml /etc/firewalld/services
@@ -166,6 +166,22 @@ cargo build --release -p hopdeck-console
 # install hopdeck and its console frontend
 sudo cp target/release/hopdeck target/release/hopdeck-console /usr/local/bin/
 ```
+
+### Building a .deb (Debian / Ubuntu / UOS):
+```sh
+# builds both release binaries (unless --skip-build) and stages the package
+packaging/debian/build-deb.sh
+
+# install the generated package
+sudo apt install ./target/deb/hopdeck_*_amd64.deb
+```
+The package installs `/usr/bin/hopdeck` and `/usr/bin/hopdeck-console`, the
+desktop entry (`/usr/share/applications/hopdeck.desktop`), the icon
+(`/usr/share/icons/hicolor/.../hopdeck.*`), and AppStream metadata. Older
+builds used reverse-DNS names (`com.hopdeck.HopDeck.desktop`); the app removes
+that old user-local copy on launch, but a stale `hopdeck.desktop` left by a
+test binary should be deleted — a user copy shadows the system entry and may
+point at a deleted binary.
 
 ### Compiling and installing via cargo:
 ```sh
