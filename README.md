@@ -47,6 +47,7 @@ Most current desktop environments and operating systems are fully supported, thi
 - GNOME >= 45
 - KDE Plasma >= 6.1
 - Most wlroots based compositors, including Sway (>= 1.8), Hyprland and Wayfire
+- X11 sessions (mouse/keyboard sharing)
 - Windows
 - MacOS
 
@@ -54,7 +55,7 @@ Most current desktop environments and operating systems are fully supported, thi
 ### Caveats / Known Issues
 
 > [!Important]
-> - **X11** currently only has support for input emulation, i.e. can only be used on the receiving end.
+> - **X11**: input capture and emulation are supported. Capture takes an active pointer + keyboard grab when the cursor crosses an edge, so local shortcuts are swallowed while the remote machine has control. The grab is dropped when a local screen lock is reported through the MIT-SCREEN-SAVER extension. Screen sharing (video) still goes through the xdg-desktop-portal ScreenCast path, which many X11 desktops do not provide.
 >
 > - **Sway / wlroots**: Wlroots based compositors without libei support on the receiving end currently do not handle modifier events on the client side.
 > This results in CTRL / SHIFT / ALT / SUPER keys not working with a sending device that is NOT using the `layer-shell` backend
@@ -591,7 +592,7 @@ The wire frame carries the originator's TLS certificate fingerprint. The Service
 - [x] MacOS Input Capture
 - [x] Windows Input Capture
 - [x] Encryption
-- [ ] X11 Input Capture
+- [x] X11 Input Capture
 - [ ] Latency measurement and visualization
 - [ ] Bandwidth usage measurement and visualization
 - [x] Clipboard support (text, per-pair, with app-source suppression)
@@ -807,7 +808,7 @@ The following sections detail the emulation and capture backends provided by hop
 | Wayland (Gnome)           |                          | :heavy_check_mark:       |                          |                                        |     |
 | Windows                   |                          |                          | :heavy_check_mark:       |                                        |     |
 | MacOS                     |                          |                          |                          |   :heavy_check_mark:                   |     |
-| X11                       |                          |                          |                          |                                        | WIP |
+| X11                       |                          |                          |                          |                                        | :heavy_check_mark: |
 
 - `layer-shell`: This backend creates a single pixel wide window on the edges of Displays to capture the cursor using the [layer-shell protocol](https://wayland.app/protocols/wlr-layer-shell-unstable-v1).
 - `libei`: This backend uses [libei](https://gitlab.freedesktop.org/libinput/libei) and is supported by GNOME >= 45 or KDE Plasma >= 6.1.
@@ -816,4 +817,4 @@ The following sections detail the emulation and capture backends provided by hop
 - On layer-shell, local fallback returns explicitly place the cursor at the current display edge after releasing the pointer lock when the compositor supports virtual-pointer input. Other compositors use the pointer-lock position hint.
 - `windows`: Backend for input capture on Windows.
 - `macos`: Backend for input capture on MacOS.
-- `x11`: TODO (not yet supported)
+- `x11`: Grab-based capture for X11 sessions. Hot-zone segments are derived from the RandR monitor topology, and reaching one takes an active pointer + keyboard grab. The pointer is parked inside the screen so the push that crossed the edge keeps producing relative motion, and released on the release-bind chord, on the peer's Leave, or when the local screen locks. Chosen automatically when `XDG_SESSION_TYPE=x11` (or `DISPLAY` with no `WAYLAND_DISPLAY`).

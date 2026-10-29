@@ -1523,7 +1523,39 @@ fn desktop_is_hyprland(current_desktop: Option<&str>) -> bool {
     })
 }
 
-fn automatic_backend_order(_current_desktop: Option<&str>) -> Vec<Backend> {
+/// X11 sessions cannot use Wayland barriers or the portal's EIS seat, so the
+/// grab-based backend has to lead the automatic order there even when the
+/// portal happens to advertise an input-capture interface.
+#[cfg(all(unix, feature = "x11", not(target_os = "macos")))]
+fn session_is_x11(
+    session_type: Option<&str>,
+    display: Option<&str>,
+    wayland_display: Option<&str>,
+) -> bool {
+    match session_type {
+        Some(kind) => kind.eq_ignore_ascii_case("x11"),
+        None => display.is_some() && wayland_display.is_none(),
+    }
+}
+
+#[cfg(all(unix, feature = "x11", not(target_os = "macos")))]
+fn current_session_is_x11() -> bool {
+    session_is_x11(
+        std::env::var("XDG_SESSION_TYPE").ok().as_deref(),
+        std::env::var("DISPLAY").ok().as_deref(),
+        std::env::var("WAYLAND_DISPLAY").ok().as_deref(),
+    )
+}
+
+fn automatic_backend_order(current_desktop: Option<&str>) -> Vec<Backend> {
+    #[cfg(all(unix, feature = "x11", not(target_os = "macos")))]
+    let x11_session = current_session_is_x11();
+    #[cfg(not(all(unix, feature = "x11", not(target_os = "macos"))))]
+    let x11_session = false;
+    ordered_backends(current_desktop, x11_session)
+}
+
+fn ordered_backends(_current_desktop: Option<&str>, _x11_session: bool) -> Vec<Backend> {
     let backends = vec![
         #[cfg(all(unix, feature = "libei", not(target_os = "macos")))]
         Backend::InputCapturePortal,
@@ -1552,6 +1584,18 @@ fn automatic_backend_order(_current_desktop: Option<&str>) -> Vec<Backend> {
     if desktop_is_hyprland(_current_desktop) {
         let mut backends = backends;
         backends.swap(0, 1);
+        return backends;
+    }
+
+    #[cfg(all(unix, feature = "x11", not(target_os = "macos")))]
+    if _x11_session {
+        let mut backends = backends;
+        if let Some(index) = backends
+            .iter()
+            .position(|backend| matches!(backend, Backend::X11))
+        {
+            backends.swap(0, index);
+        }
         return backends;
     }
 
@@ -1588,6 +1632,8 @@ async fn create(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(all(unix, feature = "x11", not(target_os = "macos")))]
+    use super::session_is_x11;
     use super::{
         Backend, CaptureEvent, InputCapture, Position, model_topology_motion,
         normalize_cursor_in_layout, scale_motion, wrapping_generation_is_newer,
@@ -1598,8 +1644,24 @@ mod tests {
         feature = "layer_shell",
         not(target_os = "macos")
     ))]
-    use super::{automatic_backend_order, desktop_is_hyprland};
+    use super::{desktop_is_hyprland, ordered_backends};
     use input_event::display::DisplayLayout;
+
+    #[cfg(all(unix, feature = "x11", not(target_os = "macos")))]
+    #[test]
+    fn x11_session_detection_prefers_the_explicit_session_type() {
+        assert!(session_is_x11(Some("x11"), Some(":0"), None));
+        assert!(session_is_x11(Some("X11"), Some(":0"), Some("wayland-0")));
+        assert!(!session_is_x11(
+            Some("wayland"),
+            Some(":0"),
+            Some("wayland-0")
+        ));
+        // No session type: treat "X socket and no Wayland socket" as X11.
+        assert!(session_is_x11(None, Some(":0"), None));
+        assert!(!session_is_x11(None, Some(":0"), Some("wayland-0")));
+        assert!(!session_is_x11(None, None, None));
+    }
 
     #[test]
     fn cursor_model_uses_receiver_sensitivity_on_both_axes() {
@@ -1899,12 +1961,18 @@ mod tests {
     ))]
     #[test]
     fn hyprland_prefers_layer_shell_but_other_desktops_prefer_portal() {
-        let hyprland = automatic_backend_order(Some("Hyprland"));
+        let hyprland = ordered_backends(Some("Hyprland"), false);
         assert_eq!(hyprland[0], Backend::LayerShell);
         assert_eq!(hyprland[1], Backend::InputCapturePortal);
 
-        let gnome = automatic_backend_order(Some("GNOME"));
+        let gnome = ordered_backends(Some("GNOME"), false);
         assert_eq!(gnome[0], Backend::InputCapturePortal);
         assert_eq!(gnome[1], Backend::LayerShell);
+
+        #[cfg(all(unix, feature = "x11", not(target_os = "macos")))]
+        {
+            let x11 = ordered_backends(Some("GNOME"), true);
+            assert_eq!(x11[0], Backend::X11);
+        }
     }
 }

@@ -43,6 +43,9 @@ wayland-protocols-wlr = { version = "0.3.1", features = [
     "client",
 ], optional = true }
 x11 = { version = "2.21.0", features = ["xlib", "xtest"], optional = true }
+# `poll(2)` waits on the X11 socket and the capture wake pipe together. Same
+# libc the x11 bindings already link against.
+libc = { version = "0.2", optional = true }
 ashpd = { version = "0.13.9", default-features = false, features = [
     "input_capture",
     "tokio",
@@ -51,8 +54,9 @@ reis = { version = "0.7.1", features = ["tokio"], optional = true }
 # Used unconditionally on Linux for frontmost-app detection in
 # `frontmost_app::linux_x11`. Already pulled in transitively via
 # arboard's wayland-data-control feature, so listing it here just
-# pins it as a direct dep.
-x11rb = "0.13"
+# pins it as a direct dep. `randr`/`screensaver` back the X11 capture
+# backend's monitor topology and lock detection.
+x11rb = { version = "0.13", features = ["randr", "screensaver"] }
 
 [target.'cfg(target_os="macos")'.dependencies]
 core-graphics = { version = "0.25.0", features = ["highsierra"] }
@@ -87,5 +91,5 @@ layer_shell = [
     "dep:wayland-protocols",
     "dep:wayland-protocols-wlr",
 ]
-x11 = ["dep:x11"]
+x11 = ["dep:x11", "dep:libc"]
 libei = ["dep:reis", "dep:ashpd"]
