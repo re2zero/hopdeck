@@ -547,6 +547,7 @@ impl Service {
                 self.remove_client(handle).await;
                 self.save_config().await;
             }
+            FrontendRequest::Disconnect(handle) => self.disconnect_client(handle).await,
             FrontendRequest::EnableCapture => self.capture.reenable(),
             FrontendRequest::EnableEmulation => self.emulation.reenable(),
             FrontendRequest::Enumerate() => self.enumerate(),
@@ -574,6 +575,10 @@ impl Service {
             FrontendRequest::RemoveAuthorizedKey(key) => {
                 self.remove_authorized_key(key);
                 self.save_config().await;
+            }
+            FrontendRequest::RejectConnection(fingerprint) => {
+                log::info!("rejecting inbound sessions from {fingerprint} at the user's request");
+                self.emulation.kill_incoming(fingerprint);
             }
             FrontendRequest::UpdateEnterHook(handle, enter_hook) => {
                 self.update_enter_hook(handle, enter_hook)
@@ -1566,6 +1571,11 @@ impl Service {
             if self.client_manager.connect_mode(handle) != ConnectMode::Reverse {
                 continue;
             }
+            // A user-disconnected client stays disconnected: no zombie
+            // reset, no keepalive ping (which would re-dial).
+            if self.conn.is_user_disconnected(handle) {
+                continue;
+            }
             // D31④: a reverse transport that died before/without a live
             // adopted session looks alive forever — the ping below is a
             // plain UDP write on the dead DTLS conn and succeeds silently,
@@ -1911,6 +1921,34 @@ impl Service {
         let keys = self.authorized_keys.read().expect("lock").clone();
         self.emulation.set_incoming_peers(keys.clone());
         self.notify_frontend(FrontendEvent::AuthorizedUpdated(keys));
+        // Revoking trust also ends the peer's live sessions right away:
+        // a session that outlived its authorization would keep injecting
+        // input until its own idle timeout, which contradicts the
+        // revocation. Future handshakes are refused by the now-missing
+        // table entry.
+        self.emulation.kill_incoming(fp);
+    }
+
+    /// User-requested "disconnect this device": kill the outbound
+    /// session, latch the re-dial suppression, and kill every inbound
+    /// session from the device's fingerprint. The device may still dial
+    /// us back in — staying connected to an authorized peer is its
+    /// choice; permanent refusal is revocation's business. Cleared by
+    /// an explicit connect (`ConnectTo` / activation).
+    async fn disconnect_client(&mut self, handle: ClientHandle) {
+        log::info!("disconnecting client {handle} at the user's request");
+        self.conn.set_user_disconnected(handle, true);
+        let fingerprint = self
+            .client_manager
+            .get_state(handle)
+            .and_then(|(_, state)| state.peer_fingerprint.clone());
+        self.conn.reset_handle(handle).await;
+        if let Some(fp) = fingerprint {
+            self.emulation.kill_incoming(fp);
+        } else {
+            log::debug!("client {handle}: no known fingerprint, nothing inbound to kill");
+        }
+        self.broadcast_client(handle);
     }
 
     fn enumerate(&mut self) {
@@ -1964,6 +2002,8 @@ impl Service {
             }
         };
         self.backfill_peer_fingerprints();
+        // An explicit connect overrides a user disconnect.
+        self.conn.set_user_disconnected(handle, false);
         self.activate_client(handle);
         if let Err(e) = self.conn.send(ProtoEvent::Ping, handle).await {
             // A failed dial leaves the client offline in the list; the
@@ -2008,6 +2048,9 @@ impl Service {
 
         /* activate the client */
         if self.client_manager.activate_client(handle) {
+            // Re-activation is an explicit user connect; it overrides a
+            // user disconnect.
+            self.conn.set_user_disconnected(handle, false);
             /* notify capture and frontends */
             let command_as_ctrl = self.client_manager.command_as_ctrl(handle);
             let crossing_modifier = self.client_manager.required_crossing_modifier(handle);
@@ -2044,6 +2087,9 @@ impl Service {
         // Same handle-reuse concern for the tunnel snapshot: drop it before
         // the slot can be handed to another peer.
         self.tunnel_forwards.remove(&handle);
+        // The numeric handle can be reused by a different peer; never let a
+        // stale suppression outlive the client it was latched for.
+        self.conn.set_user_disconnected(handle, false);
         if self
             .client_manager
             .remove_client(handle)

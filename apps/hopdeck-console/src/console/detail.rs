@@ -517,7 +517,6 @@ impl Console {
         let name = entry.name();
         let handle = entry.handle;
         let writer = self.writer.clone();
-        let entity = cx.entity();
         let decline_fp = fingerprint.clone();
         let decline_name = name.clone();
         let accept_name = name.clone();
@@ -580,19 +579,21 @@ impl Console {
                             )
                             .child(
                                 Button::new(SharedString::from(format!("auth-decline-{handle}")))
-                                    .label("忽略")
+                                    .label("拒绝")
                                     .ghost()
                                     .danger()
                                     .small()
                                     .on_click(cx.listener(
                                         move |this, _: &ClickEvent, _, cx| {
                                             this.awaiting_auth.remove(&decline_fp);
-                                            entity.update(cx, |this, _| {
-                                                this.journal(
-                                                    super::logbar::LogLevel::Info,
-                                                    format!("已忽略「{decline_name}」的连接请求（未通知服务，对方重试超时后自动停止）"),
-                                                );
-                                            });
+                                            this.journal(
+                                                super::logbar::LogLevel::Warn,
+                                                format!("已拒绝「{decline_name}」的连接请求，并断开其现有连接"),
+                                            );
+                                            this.request(FrontendRequest::RejectConnection(
+                                                decline_fp.to_string(),
+                                            ));
+                                            cx.notify();
                                         },
                                     )),
                             ),
@@ -741,6 +742,26 @@ impl Console {
 
         let mut row = h_flex().flex_wrap().gap_2().mt_2();
         if online {
+            row = row.child(
+                Button::new("disconnect-device")
+                    .icon(Icon::new(IconName::Unlink))
+                    .label("断开连接")
+                    .outline()
+                    .small()
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, _cx| {
+                        let Some(entry) = this.selected_entry() else {
+                            return;
+                        };
+                        this.journal(
+                            super::logbar::LogLevel::Info,
+                            format!(
+                                "断开「{}」的所有会话；重新激活或连接前不再自动重拨",
+                                entry.name()
+                            ),
+                        );
+                        this.request(FrontendRequest::Disconnect(entry.handle));
+                    })),
+            );
             row = row.child(self.render_edit_button(cx, true));
         } else {
             row = row.child(

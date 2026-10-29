@@ -780,6 +780,12 @@ pub enum FrontendRequest {
     ChangePort(u16),
     /// remove a client
     Delete(ClientHandle),
+    /// Tear down every session with this device at the user's request:
+    /// the outbound session (if any) and every inbound session from the
+    /// device's fingerprint. Unlike the config-edit resets, the lazy-dial
+    /// suppression is latched so nothing re-dials until the user
+    /// explicitly connects again (`ConnectTo` or re-activation).
+    Disconnect(ClientHandle),
     /// request an enumeration of all clients
     Enumerate(),
     /// resolve dns
@@ -802,6 +808,12 @@ pub enum FrontendRequest {
     AuthorizeKey(String, String),
     /// remove fingerprint (fingerprint)
     RemoveAuthorizedKey(String),
+    /// Kill every live inbound session from this fingerprint, including
+    /// one parked at the access-password challenge. The daemon-side half
+    /// of the console's "拒绝" action: unlike a purely local dismissal,
+    /// the peer's connection is actually closed instead of being left to
+    /// time out on its own retries.
+    RejectConnection(String),
     /// Answer a pending [`FrontendEvent::PasswordRequired`] challenge on
     /// the outbound connection toward `addr`. Held in memory only; a
     /// rejected password is dropped so the next attempt prompts again.
@@ -1258,6 +1270,28 @@ mod tests {
                 assert_eq!(handle, 3);
                 assert_eq!(mode, TransportMode::Tcp);
             }
+            other => panic!("wrong variant decoded: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn frontend_request_disconnect_wire_shape_is_pinned() {
+        let request = FrontendRequest::Disconnect(7);
+        let json = serde_json::to_string(&request).unwrap();
+        assert_eq!(json, r#"{"Disconnect":7}"#);
+        match serde_json::from_str(&json).unwrap() {
+            FrontendRequest::Disconnect(handle) => assert_eq!(handle, 7),
+            other => panic!("wrong variant decoded: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn frontend_request_reject_connection_wire_shape_is_pinned() {
+        let request = FrontendRequest::RejectConnection("ab:cd:ef".to_string());
+        let json = serde_json::to_string(&request).unwrap();
+        assert_eq!(json, r#"{"RejectConnection":"ab:cd:ef"}"#);
+        match serde_json::from_str(&json).unwrap() {
+            FrontendRequest::RejectConnection(fp) => assert_eq!(fp, "ab:cd:ef"),
             other => panic!("wrong variant decoded: {other:?}"),
         }
     }

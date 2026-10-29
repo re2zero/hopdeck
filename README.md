@@ -330,6 +330,15 @@ first connection both machines show the same fingerprint; accepting it trusts
 the device and lets it send input here. The local fingerprint is shown in the
 console's General settings.
 
+An online device's detail page has a **Disconnect** button: it tears down every
+session with that device — the outbound one and every inbound session from its
+fingerprint — and suppresses automatic re-dialing until you connect again
+explicitly. An untrusted device knocking shows up as a pending authorization
+card where **Reject** closes its connection right away (with an access password
+configured, the peer would otherwise sit at the password challenge until it
+times out); **Ignore** only dismisses the prompt locally. Revoking a device's
+trust also ends its live sessions immediately.
+
 Authorized devices can be persisted using the configuration file (see [Configuration](#configuration)).
 
 If the device still can not be entered, make sure you have **UDP and TCP port**

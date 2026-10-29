@@ -98,6 +98,8 @@ pub(crate) enum HopDeckConnectionError {
     Tcp(io::Error),
     #[error("not connected")]
     NotConnected,
+    #[error("disconnected by the user")]
+    UserDisconnected,
     #[error("emulation is disabled on the target device")]
     TargetEmulationDisabled,
     #[error("Connection timed out")]
@@ -119,7 +121,11 @@ impl HopDeckConnectionError {
             }
             HopDeckConnectionError::Webrtc(webrtc_util::Error::Io(e)) => is_unreachable_io(&e.0),
             HopDeckConnectionError::Dtls(e) => is_unreachable_dtls(e),
-            HopDeckConnectionError::Tls(_) | HopDeckConnectionError::TargetEmulationDisabled => {
+            HopDeckConnectionError::Tls(_)
+            | HopDeckConnectionError::TargetEmulationDisabled
+            // Not a dial outcome at all: the user disconnected the client
+            // and no dial was started, so there is nothing to fall back on.
+            | HopDeckConnectionError::UserDisconnected => {
                 false
             }
             // Any other webrtc-util error means the local stack gave up
@@ -671,6 +677,12 @@ pub(crate) struct HopDeckConnection {
     /// restart re-probes from UDP, which is the safe default (a stale
     /// TCP preference would survive a network move that restored UDP).
     transport_cache: Rc<RefCell<HashMap<ClientHandle, TransportKind>>>,
+    /// Handles the user explicitly disconnected. While latched, the
+    /// lazy-dial path in [`Self::send`] refuses to start a new
+    /// connection — every config-edit reset would otherwise be undone by
+    /// the next lazy send or reverse-dial tick. Cleared by an explicit
+    /// user connect (`ConnectTo` / activation) or client removal.
+    user_disconnected: Rc<RefCell<HashSet<ClientHandle>>>,
 }
 
 impl HopDeckConnection {
@@ -696,6 +708,7 @@ impl HopDeckConnection {
             retry_state: Default::default(),
             pending_passwords: Default::default(),
             transport_cache: Default::default(),
+            user_disconnected: Default::default(),
         }
     }
 
@@ -770,7 +783,24 @@ impl HopDeckConnection {
             retry_state: self.retry_state.clone(),
             pending_passwords: self.pending_passwords.clone(),
             transport_cache: self.transport_cache.clone(),
+            user_disconnected: self.user_disconnected.clone(),
         }
+    }
+
+    /// Latch (or clear) the user-disconnect suppression for `handle`.
+    /// While latched, [`Self::send`] never starts a dial for the handle;
+    /// an already-established session is unaffected (killing one is the
+    /// caller's separate `reset_handle` step).
+    pub(crate) fn set_user_disconnected(&self, handle: ClientHandle, latched: bool) {
+        if latched {
+            self.user_disconnected.borrow_mut().insert(handle);
+        } else {
+            self.user_disconnected.borrow_mut().remove(&handle);
+        }
+    }
+
+    pub(crate) fn is_user_disconnected(&self, handle: ClientHandle) -> bool {
+        self.user_disconnected.borrow().contains(&handle)
     }
 
     pub(crate) async fn send(
@@ -862,6 +892,10 @@ impl HopDeckConnection {
         // check if we are already trying to connect
         let mut connecting = self.connecting.lock().await;
         if !connecting.contains_key(&handle) && self.should_attempt(handle) {
+            if self.is_user_disconnected(handle) {
+                log::debug!("client {handle}: dial suppressed (disconnected by the user)");
+                return Err(HopDeckConnectionError::UserDisconnected);
+            }
             // A prospective session is not established yet. Clear any stale
             // address first so `current_session()` cannot expose the dial token
             // to Capture as a usable DTLS generation.
@@ -2127,6 +2161,48 @@ mod tests {
             HopDeckConnectionError::Tcp(io::Error::from(io::ErrorKind::HostUnreachable))
                 .is_transport_failure()
         );
+    }
+
+    /// A user disconnect latches the handle so the lazy-send path never
+    /// starts a dial again; an explicit connect clears the latch and
+    /// ordinary dialing resumes.
+    #[tokio::test]
+    async fn user_disconnect_latch_suppresses_the_lazy_dial() {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let cert = Certificate::generate_self_signed(["hopdeck-latch".to_owned()])
+                    .expect("certificate");
+                let manager = ClientManager::default();
+                let handle = manager.add_client();
+                // A dial target so an un-suppressed send reaches the dial
+                // path; nothing answers and the spawned dial dies with
+                // the test.
+                manager.set_fix_ips(handle, vec!["127.0.0.1".parse().unwrap()]);
+                let conn = HopDeckConnection::new(cert, manager, Default::default(), None);
+
+                conn.set_user_disconnected(handle, true);
+                let error = conn
+                    .send(ProtoEvent::Ping, handle)
+                    .await
+                    .expect_err("suppressed");
+                assert!(matches!(error, HopDeckConnectionError::UserDisconnected));
+                assert!(
+                    !conn.connecting.lock().await.contains_key(&handle),
+                    "no dial may be started for a latched handle"
+                );
+
+                conn.set_user_disconnected(handle, false);
+                let error = conn
+                    .send(ProtoEvent::Ping, handle)
+                    .await
+                    .expect_err("offline");
+                assert!(
+                    matches!(error, HopDeckConnectionError::NotConnected),
+                    "after the latch clears, the ordinary dial path runs"
+                );
+            })
+            .await;
     }
 
     /// The core fallback acceptance case end to end over loopback: nothing

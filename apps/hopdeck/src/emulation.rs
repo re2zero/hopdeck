@@ -331,6 +331,13 @@ pub(crate) enum EmulationRequest {
         session: ListenerSession,
         event: ProtoEvent,
     },
+    /// User-requested kill switch: close every live inbound session from
+    /// this fingerprint (authenticated or still parked at the
+    /// access-password challenge) and publish `Disconnected` for each so
+    /// the ordinary cleanup path runs.
+    KillIncoming {
+        fingerprint: String,
+    },
     Terminate,
 }
 
@@ -423,6 +430,16 @@ impl Emulation {
     pub(crate) fn set_incoming_peers(&self, peers: HashMap<String, IncomingPeerConfig>) {
         self.request_tx
             .send(EmulationRequest::SetIncomingPeers(peers))
+            .expect("channel closed")
+    }
+
+    /// Kill every live inbound session from `fingerprint` (user-facing
+    /// "reject" / "disconnect"). Fire-and-forget: each closed session
+    /// publishes `Disconnected`, so cleanup and the frontend echo ride
+    /// the ordinary path.
+    pub(crate) fn kill_incoming(&self, fingerprint: String) {
+        self.request_tx
+            .send(EmulationRequest::KillIncoming { fingerprint })
             .expect("channel closed")
     }
 
@@ -1290,6 +1307,9 @@ impl ListenTask {
                                 "dropping video announce for stale session {session} from {addr}"
                             );
                         }
+                    }
+                    EmulationRequest::KillIncoming { fingerprint } => {
+                        self.listener.close_peer_sessions(&fingerprint).await;
                     }
                     EmulationRequest::Terminate => break,
                 },

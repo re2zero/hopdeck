@@ -533,6 +533,16 @@ impl HopDeckListener {
         self.listen_tx.close();
     }
 
+    /// Close every live session from `fingerprint` — authenticated or
+    /// still parked at the access-password challenge — and publish
+    /// `Disconnected` for each so emulation-side bookkeeping is cleaned
+    /// up through the ordinary path. This is the kill switch behind the
+    /// user-facing "reject" and "disconnect" actions: unlike eviction
+    /// after a newer session arrives, nothing is kept.
+    pub(crate) async fn close_peer_sessions(&self, fingerprint: &str) {
+        close_peer_sessions_in(&self.conns, &self.sessions, fingerprint, &self.listen_tx).await;
+    }
+
     pub(crate) async fn reply(
         &self,
         addr: SocketAddr,
@@ -989,6 +999,47 @@ async fn evict_peer_sessions(
         let _ = slot.conn.close().await;
         let _ = listen_tx.send(ListenEvent::Disconnected {
             addr: old_addr,
+            session: slot.session,
+        });
+    }
+}
+
+/// User-requested kill switch: close every session from `fingerprint`
+/// (nothing is kept, unlike [`evict_peer_sessions`]) and publish
+/// `Disconnected` for each so the ordinary cleanup path runs — including
+/// sessions still parked at the access-password challenge, which live in
+/// the same table.
+async fn close_peer_sessions_in(
+    conns: &Rc<AsyncMutex<HashMap<SocketAddr, AcceptedConnection>>>,
+    sessions: &ListenerSessions,
+    fingerprint: &str,
+    listen_tx: &Sender<ListenEvent>,
+) {
+    let killed = {
+        let mut guard = conns.lock().await;
+        let stale: Vec<(SocketAddr, ListenerSession)> = guard
+            .iter()
+            .filter(|(_, slot)| slot.fingerprint == fingerprint)
+            .map(|(addr, slot)| (*addr, slot.session))
+            .collect();
+        let mut removed = Vec::with_capacity(stale.len());
+        for (addr, session) in stale {
+            if let Some(slot) = remove_connection_if_current(&mut guard, addr, session) {
+                sessions.remove_if_current(addr, session);
+                removed.push((addr, slot));
+            }
+        }
+        removed
+    };
+    for (addr, slot) in killed {
+        log::info!(
+            "closing {} session {} from {fingerprint} at {addr} (user request)",
+            slot.transport,
+            slot.session
+        );
+        let _ = slot.conn.close().await;
+        let _ = listen_tx.send(ListenEvent::Disconnected {
+            addr,
             session: slot.session,
         });
     }
@@ -1757,6 +1808,80 @@ mod tests {
                         .await
                         .is_err(),
                     "only the superseded session is reported"
+                );
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn close_peer_sessions_kills_every_session_of_the_fingerprint() {
+        // The kill switch behind "reject"/"disconnect": every session from
+        // the fingerprint dies at every address (nothing kept, unlike
+        // eviction), sessions from other fingerprints survive, and each
+        // kill publishes `Disconnected` for the ordinary cleanup path.
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let conns: Rc<AsyncMutex<HashMap<SocketAddr, AcceptedConnection>>> =
+                    Default::default();
+                let sessions = ListenerSessions::default();
+                let (listen_tx, mut listen_rx) = channel();
+
+                let first: SocketAddr = "10.0.0.1:1000".parse().unwrap();
+                let second: SocketAddr = "10.0.0.2:2000".parse().unwrap();
+                let other_addr: SocketAddr = "10.0.0.3:3000".parse().unwrap();
+                let first_session = sessions.allocate(first);
+                let second_session = sessions.allocate(second);
+                let _ = sessions.allocate(other_addr);
+                *conns.lock().await = HashMap::from([
+                    (
+                        first,
+                        AcceptedConnection {
+                            session: first_session,
+                            conn: test_conn().await,
+                            fingerprint: "aa".into(),
+                            transport: TransportKind::Udp,
+                        },
+                    ),
+                    (
+                        second,
+                        AcceptedConnection {
+                            session: second_session,
+                            conn: test_conn().await,
+                            fingerprint: "aa".into(),
+                            transport: TransportKind::Tcp,
+                        },
+                    ),
+                    (
+                        other_addr,
+                        AcceptedConnection {
+                            session: 3,
+                            conn: test_conn().await,
+                            fingerprint: "bb".into(),
+                            transport: TransportKind::Udp,
+                        },
+                    ),
+                ]);
+
+                close_peer_sessions_in(&conns, &sessions, "aa", &listen_tx).await;
+
+                let guard = conns.lock().await;
+                assert_eq!(guard.len(), 1, "only the other fingerprint survives");
+                assert!(guard.contains_key(&other_addr));
+                drop(guard);
+                assert!(!sessions.is_current(first, first_session));
+                assert!(!sessions.is_current(second, second_session));
+                for expected in [first, second] {
+                    match listen_rx.recv().await.expect("disconnect event") {
+                        ListenEvent::Disconnected { addr, .. } => assert_eq!(addr, expected),
+                        _ => panic!("expected a Disconnected event for each killed session"),
+                    }
+                }
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(50), listen_rx.recv())
+                        .await
+                        .is_err(),
+                    "the surviving session is never reported"
                 );
             })
             .await;

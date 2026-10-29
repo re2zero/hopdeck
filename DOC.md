@@ -201,6 +201,21 @@ it in the device row and detail header and lets the user switch the preference
 (`auto` / `udp` / `tcp`) from the edit form via `FrontendRequest::SetTransport`;
 the daemon drops the live session so the new policy applies to the next dial.
 
+**User-requested teardown.** Unlike the config-edit resets above (which drop
+the session to force a re-dial under the new policy), `FrontendRequest::Disconnect`
+ends every session with a device *and stays disconnected*: the connect layer
+latches the handle so the lazy-dial path and the reverse-dial tick refuse to
+re-dial until an explicit `ConnectTo` or re-activation clears the latch. It
+also kills every inbound session from the device's fingerprint via
+`EmulationRequest::KillIncoming`, which closes each session in the listener
+table — including one still parked at the access-password challenge — and
+publishes the ordinary `Disconnected` cleanup events. `FrontendRequest::RejectConnection`
+is the same inbound kill on its own, wired to the console's "Reject" action on
+a pending authorization card (a local "ignore" would leave a password-gated
+peer sitting at the challenge). Revoking a fingerprint
+(`RemoveAuthorizedKey`) ends that peer's live sessions as well — a session
+must not outlive its authorization.
+
 ## Reverse Tunnel Forwarding (M2c)
 
 On a one-way network (the restricted side dials out, the exit side cannot

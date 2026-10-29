@@ -588,6 +588,12 @@ impl Console {
                 }
                 self.remote_hosts.insert(fingerprint, state);
             }
+            FrontendEvent::IncomingDisconnected(addr) => {
+                // Covers user-requested kills and the peer hanging up
+                // alike; the State refresh arrives separately and drives
+                // the online badge.
+                self.journal(LogLevel::Info, format!("入站连接已断开：{addr}"));
+            }
             _ => {}
         }
         cx.notify();
