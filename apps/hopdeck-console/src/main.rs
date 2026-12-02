@@ -74,6 +74,11 @@ fn main() {
             // icons. `D_DTK_SIZEMODE=1` selects the compact metrics.
             DtkTheme::init_with_size_mode(cx, initial_color_type(), SizeMode::from_env());
             DtkIconState::init(cx);
+            // dtk-gpui 0.1.1 embeds only a base icon set by default; the
+            // console uses standard DTK names (dialog-ok, window-close,
+            // go-previous, …) that live in the system theme, so opt back
+            // into the DSG/XDG lookup chain (Linux only).
+            dtk_gpui::icons::set_system_icons(true);
 
             // The console keeps a fixed product height (design D16): content
             // switches must not resize the window. The user may still resize it.

@@ -26,13 +26,13 @@ pub(crate) mod window_deco;
 
 use crate::ipc::{FeedEvent, RequestWriter};
 use dtk_gpui::icons::DtkIcon;
-use dtk_gpui::theme::ActiveDtkTheme;
+use dtk_gpui::theme::{ActiveDtkTheme, DtkThemeFontExt};
 use dtk_gpui::widgets::{
     Dialog, DialogButton, IconButton, MENU_FONT_SIZE, MessageManager, MessageManagerState,
-    MessageSpec, TAB_FONT_FAMILY, Titlebar, TitlebarMenu, TitlebarMenuItem, WindowFrame,
-    default_window_buttons, item_background_hover, line_edit, measure_text_width,
-    menu_width_for_items_for, search_edit, titlebar_height_for, titlebar_icon_size_for,
-    titlebar_right_width, window_button_size_for, window_is_screen_filled,
+    MessageSpec, Titlebar, TitlebarMenu, TitlebarMenuItem, WindowFrame, default_window_buttons,
+    item_background_hover, line_edit, measure_text_width, menu_width_for_items_for, search_edit,
+    titlebar_height_for, titlebar_icon_size_for, titlebar_right_width, window_button_size_for,
+    window_is_screen_filled,
 };
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
@@ -57,8 +57,6 @@ use std::net::IpAddr;
 
 /// The window title shared by the titlebar and the WM.
 pub(crate) const WINDOW_TITLE: &str = "HopDeck 桌联";
-/// DTK application font (the library's oracle font).
-pub(super) const UI_FONT: &str = "Noto Sans CJK SC";
 /// Monospace font for fingerprints, addresses and logs.
 pub(super) const MONO_FONT: &str = "Noto Sans Mono CJK SC";
 
@@ -997,7 +995,7 @@ impl Console {
             .flex_col()
             .bg(p.window().to_hsla())
             .text_color(p.window_text().to_hsla())
-            .font_family(UI_FONT)
+            .font_family(cx.dtk_font().effective_family())
             .font_weight(FontWeight::MEDIUM)
             .child(titlebar)
             .child(body)
@@ -1028,12 +1026,15 @@ impl Console {
     ) -> impl IntoElement {
         let size_mode = cx.dtk_theme().size_mode();
         let items = menu_items(cx);
+        // Measure with the theme's effective family (v0.1.1 moved the
+        // font out of the widget constants into FontConfig).
+        let font_family = cx.dtk_font().effective_family();
         let menu_width = menu_width_for_items_for(
             size_mode,
             items
                 .iter()
                 .map(|item| (item.label().as_ref(), item.is_submenu())),
-            |text| measure_text_width(window, text, TAB_FONT_FAMILY, MENU_FONT_SIZE),
+            |text| measure_text_width(window, text, &font_family, MENU_FONT_SIZE),
         );
         let right_width = titlebar_right_width(
             default_window_buttons(true).len(),

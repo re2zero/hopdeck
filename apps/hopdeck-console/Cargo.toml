@@ -8,7 +8,7 @@ repository.workspace = true
 
 [dependencies]
 futures = "0.3.28"
-# UI stack pinned by dtk-gpui 0.11 (its widgets are built against
+# UI stack pinned by dtk-gpui (its widgets are built against
 # gpui-kit 0.11 / gpui-pre 0.3.14; mixing the old 0.8 stack with it
 # leaves two incompatible `gpui_kit` type universes).
 gpui = { version = "=0.3.14", package = "gpui-pre" }
@@ -16,9 +16,10 @@ gpui-base = "0.11.0"
 gpui-component = "0.11.0"
 gpui-kit = "0.11.0"
 # DTK (Deepin Tool Kit) widgets re-implemented on GPUI, consumed as the
-# remote component library that owns the console's look:
+# remote component library that owns the console's look. Tracks the
+# v0.1.1 release; Cargo.lock pins the exact commit.
 # https://github.com/re2zero/dtk-gpui
-dtk-gpui = { git = "ssh://git@github.com/re2zero/dtk-gpui.git", rev = "733b23401c397266930825c1ee00415a942836ea" }
+dtk-gpui = { git = "ssh://git@github.com/re2zero/dtk-gpui.git", branch = "main" }
 hostname = "0.4.0"
 # Decoded-frame → `RenderImage` handoff; version-unified with gpui-pre's
 # `image` (the lockfile already carries it).

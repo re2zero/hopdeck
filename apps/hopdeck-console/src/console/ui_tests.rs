@@ -98,6 +98,9 @@ fn open_console(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<Console>) {
         gpui_kit::init(cx);
         DtkTheme::init_with_size_mode(cx, ColorType::Light, SizeMode::Normal);
         DtkIconState::init(cx);
+        // Mirror production: standard DTK icon names resolve through the
+        // system theme (0.1.1 defaults to the embedded set only).
+        dtk_gpui::icons::set_system_icons(true);
         let bounds = Bounds {
             origin: Point::default(),
             size: Size {

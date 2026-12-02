@@ -27,8 +27,8 @@ protocol.
 
 `hopdeck-console` renders with
 [dtk-gpui](https://github.com/re2zero/dtk-gpui), DTK-styled widgets on GPUI,
-pinned as a git dependency in `apps/hopdeck-console/Cargo.toml`. The widget
-layer owns presentation only: daemon-facing state and IPC stay in this
+tracked as a git dependency (v0.1.1, pinned to a commit by `Cargo.lock`). The
+widget layer owns presentation only: daemon-facing state and IPC stay in this
 workspace.
 
 ## Rename compatibility (Mousehop → HopDeck, 2026-10)

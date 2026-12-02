@@ -1906,8 +1906,8 @@ checksum = "75b325c5dbd37f80359721ad39aca5a29fb04c89279657cffdda8736d0c0b9d2"
 
 [[package]]
 name = "dtk-gpui"
-version = "0.1.0"
-source = "git+ssh://git@github.com/re2zero/dtk-gpui.git?rev=733b23401c397266930825c1ee00415a942836ea#733b23401c397266930825c1ee00415a942836ea"
+version = "0.1.1"
+source = "git+ssh://git@github.com/re2zero/dtk-gpui.git?branch=main#002e2b41f5b957067000500789d54d11b6d79bfa"
 dependencies = [
  "gpui-kit",
  "icons",
@@ -4227,12 +4227,15 @@ dependencies = [
 
 [[package]]
 name = "icons"
-version = "0.1.0"
-source = "git+ssh://git@github.com/re2zero/dtk-gpui.git?rev=733b23401c397266930825c1ee00415a942836ea#733b23401c397266930825c1ee00415a942836ea"
+version = "0.1.1"
+source = "git+ssh://git@github.com/re2zero/dtk-gpui.git?branch=main#002e2b41f5b957067000500789d54d11b6d79bfa"
 dependencies = [
  "gpui-kit",
  "image",
+ "log",
  "resvg 0.46.0",
+ "serde_json",
+ "sha2 0.10.9",
  "theme",
  "usvg 0.46.0",
 ]
@@ -8617,10 +8620,11 @@ dependencies = [
 
 [[package]]
 name = "theme"
-version = "0.1.0"
-source = "git+ssh://git@github.com/re2zero/dtk-gpui.git?rev=733b23401c397266930825c1ee00415a942836ea#733b23401c397266930825c1ee00415a942836ea"
+version = "0.1.1"
+source = "git+ssh://git@github.com/re2zero/dtk-gpui.git?branch=main#002e2b41f5b957067000500789d54d11b6d79bfa"
 dependencies = [
  "gpui-kit",
+ "log",
  "serde_json",
 ]
 
@@ -9913,15 +9917,18 @@ dependencies = [
 
 [[package]]
 name = "widgets"
-version = "0.1.0"
-source = "git+ssh://git@github.com/re2zero/dtk-gpui.git?rev=733b23401c397266930825c1ee00415a942836ea#733b23401c397266930825c1ee00415a942836ea"
+version = "0.1.1"
+source = "git+ssh://git@github.com/re2zero/dtk-gpui.git?branch=main#002e2b41f5b957067000500789d54d11b6d79bfa"
 dependencies = [
+ "dirs 6.0.0",
  "gpui-kit",
  "icons",
  "image",
  "log",
  "raw-window-handle",
+ "rust-i18n",
  "serde_json",
+ "sys-locale",
  "theme",
  "x11rb",
 ]
