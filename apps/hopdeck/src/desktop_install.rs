@@ -121,6 +121,40 @@ fn cleanup_legacy() {
     )));
 }
 
+/// Does this file look like the entry [`install`] writes? Used to leave
+/// a hand-written user override alone when cleaning up.
+fn is_generated_entry(content: &str) -> bool {
+    let mut icon = false;
+    let mut wm_class = false;
+    for line in content.lines().map(str::trim) {
+        icon |= line.strip_prefix("Icon=") == Some(ICON_NAME);
+        wm_class |= line == "StartupWMClass=hopdeck-console";
+    }
+    icon && wm_class
+}
+
+/// Remove our user-level entry when a packaged entry exists. A copy
+/// written by an earlier `cargo install`/dev run shadows the packaged
+/// entry and keeps pointing at a binary that may have been removed
+/// (e.g. a `target/release` build cleaned after installing the deb).
+/// Runs on every launch so installing the package heals an existing
+/// shadowing copy; a hand-written override is left untouched.
+fn remove_shadowed_user_entry() {
+    if !packaged_entry_exists() {
+        return;
+    }
+    let Ok(data) = xdg_data_home() else {
+        return;
+    };
+    let entry = data.join(format!("applications/{DESKTOP_ID}.desktop"));
+    let Ok(content) = std::fs::read_to_string(&entry) else {
+        return;
+    };
+    if is_generated_entry(&content) {
+        let _ = std::fs::remove_file(entry);
+    }
+}
+
 /// Install the desktop integration silently on the first normal launch,
 /// so a `cargo install`ed HopDeck shows up in launchers without the
 /// user knowing to run an extra command.
@@ -144,6 +178,9 @@ fn try_ensure_first_launch() -> io::Result<()> {
     // Remove a pre-rename user copy even when the install marker below
     // says the one-time step already ran.
     cleanup_legacy();
+    // A package install can land after a dev/cargo-install entry; drop
+    // our shadowing copy so the launcher uses the packaged entry.
+    remove_shadowed_user_entry();
 
     // The marker means the one-time first-launch step is already done.
     let state = xdg_state_home()?;
@@ -168,4 +205,23 @@ fn try_ensure_first_launch() -> io::Result<()> {
         "HopDeck ran its one-time first-launch desktop integration.\n",
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generated_entry_detection_accepts_embedded_template() {
+        assert!(is_generated_entry(DESKTOP_ENTRY));
+    }
+
+    #[test]
+    fn generated_entry_detection_rejects_user_override() {
+        let custom = "[Desktop Entry]\n\
+                      Type=Application\n\
+                      Exec=/opt/custom/hopdeck --flag\n\
+                      Icon=hopdeck\n";
+        assert!(!is_generated_entry(custom));
+    }
 }
