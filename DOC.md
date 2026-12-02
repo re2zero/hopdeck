@@ -25,6 +25,12 @@ frontends ↔ `hopdeck-ipc` ↔ daemon. `hopdeck-input-capture` depends only on
 `RunningApp`) live there so the capture layer never depends on the frontend
 protocol.
 
+`hopdeck-console` renders with
+[dtk-gpui](https://github.com/re2zero/dtk-gpui), DTK-styled widgets on GPUI,
+pinned as a git dependency in `apps/hopdeck-console/Cargo.toml`. The widget
+layer owns presentation only: daemon-facing state and IPC stay in this
+workspace.
+
 ## Rename compatibility (Mousehop → HopDeck, 2026-10)
 
 The product was renamed from Mousehop to HopDeck（桌联）in October 2026. Ports

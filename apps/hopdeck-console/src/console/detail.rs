@@ -1,20 +1,18 @@
 //! Device detail panel: summary view, edit form and the actions that
 //! talk to the daemon (connect / remove / config updates).
+//!
+//! Presentation is DTK: `Frame` cards, `PushButton`/`SuggestButton`,
+//! `IconButton`, `SwitchButton`, `ButtonBox` segments and `line_edit`
+//! inputs. The daemon-facing behavior is unchanged.
 
+use dtk_gpui::icons::DtkIcon;
+use dtk_gpui::theme::{ActiveDtkTheme, Palette};
+use dtk_gpui::widgets::{ButtonBox, ButtonBoxButton, Frame, PushButton, SwitchButton, line_edit};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyElement, AppContext, ClickEvent, Context, Div, InteractiveElement, IntoElement,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, TestSupportExt, Window,
-    assets::IconName,
-    component::{
-        ActiveTheme, Disableable, Icon, Sizable, WindowExt,
-        button::{Button, ButtonVariant, ButtonVariants},
-        h_flex,
-        input::{Input, InputState},
-        notification::Notification,
-        switch::Switch,
-        v_flex,
-    },
+    AppContext, ClickEvent, Context, Div, InteractiveElement, IntoElement, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, TestSupportExt, Window,
+    component::{h_flex, input::InputState, v_flex},
     div, img, px,
 };
 use hopdeck_ipc::{
@@ -23,10 +21,17 @@ use hopdeck_ipc::{
 };
 use std::net::IpAddr;
 
-use super::{Console, DeviceEntry, EditDraft, position_label};
+use super::{
+    ConfirmAction, Console, DeviceEntry, EditDraft, MONO_FONT, ModalState, ToastKind,
+    position_label,
+};
 
 impl Console {
     pub(super) fn render_detail(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        // `detail_scroll` is reset by `Console::render` whenever the
+        // selection or the view mode changes, so a fresh device (or the
+        // editor) starts at the top instead of inheriting the previous
+        // content's scroll position.
         div()
             .id("device-detail")
             .test_support()
@@ -34,7 +39,11 @@ impl Console {
             .min_h_0()
             .flex_col()
             .items_stretch()
+            // Hide horizontal overflow, then opt into vertical
+            // scrolling: `overflow_y_scroll` leaves x untouched.
+            .overflow_hidden()
             .overflow_y_scroll()
+            .track_scroll(&self.detail_scroll)
             .child(match self.selected_entry() {
                 Some(entry) if self.editing(entry.handle) => {
                     self.render_edit_form(entry, cx).into_any_element()
@@ -44,25 +53,29 @@ impl Console {
             })
     }
 
-    fn editing(&self, handle: ClientHandle) -> bool {
+    pub(super) fn editing(&self, handle: ClientHandle) -> bool {
         self.edit.as_ref().is_some_and(|edit| edit.handle == handle)
     }
 
     fn render_detail_placeholder(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let muted = cx.theme().muted_foreground;
+        let p = cx.dtk_palette();
         v_flex()
             .size_full()
             .items_center()
             .justify_center()
-            .gap_2()
-            .text_color(muted)
-            .child(Icon::new(IconName::MousePointer2).large().text_color(muted))
-            .child(div().text_sm().child("选择左侧设备查看详情"))
+            .gap(px(12.))
+            .text_color(p.text_tips().to_hsla())
+            .child(
+                DtkIcon::from_theme("computer")
+                    .size(px(48.))
+                    .color(p.text_tips().to_hsla()),
+            )
+            .child(div().text_size(px(15.)).child("选择左侧设备查看详情"))
             .child(
                 div()
-                    .max_w(px(300.))
+                    .max_w(px(320.))
+                    .text_size(px(12.))
                     .text_center()
-                    .text_xs()
                     .child("对方不在这个网络？在搜索框输入对方 IP 回车即可直接发起连接。"),
             )
     }
@@ -72,45 +85,50 @@ impl Console {
         entry: &DeviceEntry,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let muted = cx.theme().muted_foreground;
+        let p = cx.dtk_palette().clone();
+        let muted = p.text_tips().to_hsla();
         let name = entry.name();
         let addr = entry.addr_label();
 
         v_flex()
-            .p_4()
-            .gap_3()
+            .p(px(20.))
+            .gap(px(12.))
             .child(
                 h_flex()
                     .items_center()
-                    .gap_3()
+                    .gap(px(12.))
                     .child(self.render_device_icon(cx))
                     .child(
-                        v_flex().min_w_0().child(div().text_lg().child(name)).child(
-                            div()
-                                .text_xs()
-                                .text_color(muted)
-                                .truncate()
-                                .child(format!("{addr} · {}", entry.connect_mode_label())),
-                        ),
+                        v_flex()
+                            .min_w(px(0.))
+                            .gap(px(2.))
+                            .child(div().text_size(px(20.)).child(name))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(muted)
+                                    .truncate()
+                                    .child(format!("{addr} · {}", entry.connect_mode_label())),
+                            ),
                     )
                     .child(
                         h_flex()
                             .ml_auto()
-                            .gap_1p5()
+                            .gap(px(6.))
                             .child({
                                 let (label, tone) = self.status_chip(entry, cx);
                                 super::chip(label, tone.opacity(0.15), tone)
                             })
                             .child(super::chip(
                                 entry.connect_mode_label(),
-                                cx.theme().secondary,
-                                cx.theme().secondary_foreground,
+                                p.item_background().to_hsla(),
+                                p.text().to_hsla(),
                             ))
                             .when_some(entry.state.transport, |row, kind| {
                                 row.child(super::chip(
                                     super::transport_live_label(kind),
-                                    cx.theme().info.opacity(0.15),
-                                    cx.theme().info,
+                                    p.highlight().to_hsla().opacity(0.15),
+                                    p.highlight().to_hsla(),
                                 ))
                             })
                             .child(self.render_cloud_badge(cx)),
@@ -129,19 +147,23 @@ impl Console {
     /// The cloud remote-view reservation (design v2.2's dashed 云
     /// badge): purely a placeholder until the cloud milestone lands.
     fn render_cloud_badge(&self, cx: &mut Context<Self>) -> Div {
-        div()
-            .h_5()
-            .px_2()
-            .flex()
+        let p = cx.dtk_palette();
+        h_flex()
+            .h(px(20.))
+            .px(px(8.))
             .items_center()
-            .gap_1()
-            .rounded_full()
+            .gap(px(4.))
+            .rounded(px(10.))
             .border_1()
             .border_dashed()
-            .border_color(cx.theme().border)
-            .text_xs()
-            .text_color(cx.theme().muted_foreground)
-            .child(Icon::new(IconName::Cloud).xsmall())
+            .border_color(super::fg_overlay(p, 0.18).to_hsla())
+            .text_size(px(12.))
+            .text_color(p.text_tips().to_hsla())
+            .child(
+                DtkIcon::from_theme("cloud-upload")
+                    .size(px(12.))
+                    .color(p.text_tips().to_hsla()),
+            )
             .child("云")
     }
 
@@ -169,41 +191,48 @@ impl Console {
             ),
             RemoteHostState::Unlocked => return None,
         };
-        let theme = cx.theme();
+        let p = cx.dtk_palette().clone();
+        let warning = p.text_warning().to_hsla();
         Some(
             v_flex()
                 .id("remote-state-banner")
                 .test_support()
-                .rounded_lg()
+                .rounded(px(8.))
                 .border_1()
-                .border_color(theme.warning.opacity(0.5))
+                .border_color(warning.opacity(0.5))
                 .overflow_hidden()
                 .child(
                     h_flex()
                         .items_center()
-                        .gap_2()
-                        .px_3()
-                        .py_2()
-                        .bg(theme.warning.opacity(0.12))
-                        .text_color(theme.warning)
-                        .child(Icon::new(IconName::ShieldAlert).small())
-                        .child(div().text_sm().child(title)),
+                        .gap(px(8.))
+                        .px(px(12.))
+                        .py(px(8.))
+                        .bg(warning.opacity(0.10))
+                        .text_color(warning)
+                        .child(
+                            DtkIcon::from_theme("dialog-warning")
+                                .size(px(16.))
+                                .color(warning),
+                        )
+                        .child(div().text_size(px(14.)).child(title)),
                 )
                 .child(
                     div()
-                        .px_3()
-                        .py_2()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
+                        .px(px(12.))
+                        .py(px(8.))
+                        .text_size(px(12.))
+                        .text_color(p.text_tips().to_hsla())
                         .child(body),
                 ),
         )
     }
 
     /// Overview strip (design v2.2's `.mh-kv`): a bordered card cut
-    /// into four labeled cells by 1px dividers.
+    /// into five labeled cells by 1px dividers.
     fn render_overview_grid(&self, entry: &DeviceEntry, cx: &mut Context<Self>) -> Div {
-        let muted = cx.theme().muted_foreground;
+        let p = cx.dtk_palette().clone();
+        let muted = p.text_tips().to_hsla();
+        let line = super::fg_overlay(&p, 0.1).to_hsla();
         let cells = [
             ("共享位置", entry.position_label().into()),
             ("往返延迟", latency_label(&entry.state)),
@@ -212,31 +241,26 @@ impl Console {
             ("对端版本", peer_version(&entry.state)),
             ("来源", SharedString::from("局域网")),
         ];
-        div()
-            .mt_1()
-            .flex()
-            .rounded_lg()
-            .border_1()
-            .border_color(cx.theme().border)
-            .overflow_hidden()
-            .children(
-                cells
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, (label, value))| {
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_0p5()
-                            .px_3()
-                            .py_2()
-                            .when(index > 0, |cell| {
-                                cell.border_l_1().border_color(cx.theme().border)
-                            })
-                            .child(div().text_xs().text_color(muted).child(label))
-                            .child(div().text_sm().truncate().child(value))
-                    }),
-            )
+        div().mt(px(4.)).child(
+            Frame::new("overview-grid").padding(0.0).child(
+                h_flex().children(
+                    cells
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, (label, value))| {
+                            v_flex()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap(px(2.))
+                                .px(px(12.))
+                                .py(px(10.))
+                                .when(index > 0, |cell| cell.border_l_1().border_color(line))
+                                .child(div().text_size(px(12.)).text_color(muted).child(label))
+                                .child(div().text_size(px(14.)).truncate().child(value))
+                        }),
+                ),
+            ),
+        )
     }
 
     /// Design v2.2's 共享选项 card trio. The daemon's semantics (D22①)
@@ -250,39 +274,45 @@ impl Console {
             .map(|(fp, peer)| (fp.to_string(), peer.clone()));
         let shareable = entry.online() && trusted.is_some();
         let handle = entry.handle;
-        let name = entry.name();
 
         div().when(shareable, |this| {
             let Some((fingerprint, peer)) = trusted else {
                 return this;
             };
-            let writer = self.writer.clone();
+            let p = cx.dtk_palette().clone();
             let entity = cx.entity();
 
-            let clip_switch = Switch::new(SharedString::from(format!("clip-send-{handle}")))
-                .checked(entry.config.clipboard_send)
-                .on_click(move |checked, _, cx| {
-                    if let Some(writer) = &writer {
-                        writer.send(FrontendRequest::SetClientClipboardSend(handle, *checked));
-                    }
-                    entity.update(cx, |this, _| {
-                        this.journal(
-                            super::logbar::LogLevel::Info,
-                            format!(
-                                "剪贴板发送「{name}」→ {}",
-                                if *checked { "开" } else { "关" }
-                            ),
-                        );
-                    });
-                })
-                .small();
+            let clip_switch = {
+                let writer = self.writer.clone();
+                let name = entry.name();
+                let entity = entity.clone();
+                SwitchButton::new(SharedString::from(format!("clip-send-{handle}")))
+                    .checked(entry.config.clipboard_send)
+                    .on_change(move |checked: &bool, _, cx| {
+                        if let Some(writer) = &writer {
+                            writer.send(FrontendRequest::SetClientClipboardSend(handle, *checked));
+                        }
+                        let name = name.clone();
+                        let checked = *checked;
+                        entity.update(cx, |this, cx| {
+                            this.journal(
+                                super::logbar::LogLevel::Info,
+                                format!(
+                                    "剪贴板发送「{name}」→ {}",
+                                    if checked { "开" } else { "关" }
+                                ),
+                            );
+                            cx.notify();
+                        });
+                    })
+            };
 
             let natural_switch = {
                 let writer = self.writer.clone();
                 let fp = fingerprint.clone();
-                Switch::new(SharedString::from(format!("detail-natural-{handle}")))
+                SwitchButton::new(SharedString::from(format!("detail-natural-{handle}")))
                     .checked(peer.natural_scroll)
-                    .on_click(move |checked, _, _| {
+                    .on_change(move |checked: &bool, _, _| {
                         if let Some(writer) = &writer {
                             writer.send(FrontendRequest::SetIncomingPeerNaturalScroll(
                                 fp.clone(),
@@ -290,41 +320,37 @@ impl Console {
                             ));
                         }
                     })
-                    .small()
             };
 
             this.child(
                 v_flex()
-                    .mt_1()
+                    .mt(px(4.))
                     .child(self.render_kv_section("共享选项", cx))
                     .child(
                         h_flex()
-                            .mt_1()
-                            .gap_2()
+                            .mt(px(4.))
+                            .gap(px(8.))
                             .child(self.render_option_card(
-                                IconName::Clipboard,
+                                "edit-paste",
                                 "剪贴板共享",
                                 "本机剪贴板同步给该设备（对方也需开启接收）",
-                                clip_switch.into_any_element(),
-                                cx,
+                                clip_switch,
+                                &p,
                             ))
                             .child(self.render_option_card(
-                                IconName::Mouse,
+                                "input-keyboard",
                                 "自然滚动",
                                 "该设备发来的滚轮方向反转",
-                                natural_switch.into_any_element(),
-                                cx,
+                                natural_switch,
+                                &p,
                             ))
-                            .child(
-                                self.render_option_card(
-                                    IconName::Gauge,
-                                    "指针灵敏度",
-                                    "该设备指针移动速度倍率",
-                                    self.render_sensitivity_stepper(&fingerprint, &peer, cx)
-                                        .into_any_element(),
-                                    cx,
-                                ),
-                            ),
+                            .child(self.render_option_card(
+                                "preferences-system",
+                                "指针灵敏度",
+                                "该设备指针移动速度倍率",
+                                self.render_sensitivity_stepper(&fingerprint, &peer, cx),
+                                &p,
+                            )),
                     ),
             )
         })
@@ -334,33 +360,40 @@ impl Console {
     /// hint line, then the control row pinned to the bottom.
     fn render_option_card(
         &self,
-        icon: IconName,
+        icon: &str,
         title: &str,
         hint: &str,
-        control: AnyElement,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let muted = cx.theme().muted_foreground;
+        control: impl IntoElement,
+        p: &Palette,
+    ) -> impl IntoElement {
+        let muted = p.text_tips().to_hsla();
         let title = title.to_string();
         let hint = hint.to_string();
-        v_flex()
-            .flex_1()
-            .min_w(px(148.))
-            .gap_1()
-            .p_3()
-            .rounded_lg()
-            .border_1()
-            .border_color(cx.theme().border)
+        Frame::new(SharedString::from(format!("option-card-{title}")))
+            .padding(0.0)
             .child(
-                h_flex()
-                    .items_center()
-                    .gap_1p5()
-                    .text_sm()
-                    .child(Icon::new(icon).small().text_color(muted))
-                    .child(title),
+                v_flex()
+                    .flex_1()
+                    .min_w(px(150.))
+                    .gap(px(6.))
+                    .p(px(12.))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .text_size(px(14.))
+                            .child(DtkIcon::from_theme(icon).size(px(16.)).color(muted))
+                            .child(title),
+                    )
+                    .child(div().text_size(px(12.)).text_color(muted).child(hint))
+                    .child(
+                        h_flex()
+                            .mt(px(4.))
+                            .items_center()
+                            .justify_end()
+                            .child(control),
+                    ),
             )
-            .child(div().text_xs().text_color(muted).child(hint))
-            .child(h_flex().mt_1().items_center().justify_end().child(control))
     }
 
     /// Screen-view section (M3a increment ④): the picture toggle for the
@@ -369,7 +402,8 @@ impl Console {
     /// daemon owns the state — this switch mirrors `VideoState.viewing`
     /// exactly like the clipboard row mirrors its config.
     fn render_video_section(&self, entry: &DeviceEntry, cx: &mut Context<Self>) -> Div {
-        let muted = cx.theme().muted_foreground;
+        let p = cx.dtk_palette().clone();
+        let muted = p.text_tips().to_hsla();
         let handle = entry.handle;
         let name = entry.name();
         let is_offer = self.video.state.handle == Some(handle);
@@ -384,43 +418,53 @@ impl Console {
                 } else {
                     "拉起该设备共享的画面（对方停止共享或离线即断开）"
                 },
-                Switch::new(SharedString::from(format!("video-view-{handle}")))
+                SwitchButton::new(SharedString::from(format!("video-view-{handle}")))
                     .checked(viewing)
-                    .on_click(move |checked, _, cx| {
+                    .on_change(move |checked: &bool, _, cx| {
                         if let Some(writer) = &writer {
                             writer.send(FrontendRequest::SetVideoView(handle, *checked));
                         }
-                        entity.update(cx, |this, _| {
+                        let name = name.clone();
+                        let checked = *checked;
+                        entity.update(cx, |this, cx| {
                             this.journal(
                                 super::logbar::LogLevel::Info,
                                 format!(
                                     "远程查看「{name}」→ {}",
-                                    if *checked { "开" } else { "关" }
+                                    if checked { "开" } else { "关" }
                                 ),
                             );
+                            cx.notify();
                         });
                     })
-                    .small(),
+                    .into_any_element(),
             )
         } else {
             (
                 "该设备未提供画面共享（需对方开启 [video]）",
-                Switch::new(SharedString::from(format!("video-view-{handle}")))
+                SwitchButton::new(SharedString::from(format!("video-view-{handle}")))
                     .checked(false)
                     .disabled(true)
-                    .small(),
+                    .into_any_element(),
             )
         };
 
         let mut section = v_flex()
-            .mt_1()
+            .mt(px(4.))
             .child(self.render_kv_section("画面", cx))
-            .child(super::settings::option_row(
-                "远程查看",
-                hint,
-                control,
-                muted,
-            ));
+            .child(
+                Frame::new("video-offer-card").padding(0.0).child(
+                    div()
+                        .px(px(12.))
+                        .py(px(8.))
+                        .child(super::settings::option_row(
+                            "远程查看",
+                            hint,
+                            control,
+                            muted,
+                        )),
+                ),
+            );
         if viewing {
             section = section.child(self.render_video_surface(cx));
         }
@@ -432,18 +476,19 @@ impl Console {
     /// Contain fit scales it; the render-period naturally drops frames
     /// when the UI is slower than the stream).
     fn render_video_surface(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let muted = cx.theme().muted_foreground;
+        let p = cx.dtk_palette().clone();
+        let muted = p.text_tips().to_hsla();
         let state = &self.video.state;
         let stats = format!(
             "{}×{} · {} 帧",
             state.width, state.height, self.video.frames
         );
         let surface = h_flex()
-            .h_64()
+            .h(px(256.))
             .w_full()
-            .rounded_md()
+            .rounded(px(8.))
             .border_1()
-            .border_color(cx.theme().border)
+            .border_color(super::fg_overlay(&p, 0.12).to_hsla())
             .overflow_hidden()
             .justify_center()
             .bg(gpui_kit::black())
@@ -454,20 +499,20 @@ impl Console {
                 // image rendered at natural height and got clipped). Fix
                 // the height alone — the width derives from the ratio —
                 // and let this row center it over the black backdrop.
-                Some(image) => img(image).h_64().flex_shrink_0().into_any_element(),
+                Some(image) => img(image).h(px(256.)).flex_shrink_0().into_any_element(),
                 None => h_flex()
                     .size_full()
                     .items_center()
                     .justify_center()
-                    .text_sm()
+                    .text_size(px(14.))
                     .text_color(muted)
                     .child("等待画面…")
                     .into_any_element(),
             });
         v_flex()
-            .gap_1()
+            .gap(px(4.))
             .child(surface)
-            .child(div().text_xs().text_color(muted).child(stats))
+            .child(div().text_size(px(12.)).text_color(muted).child(stats))
     }
 
     /// The peer's authorized record, when its fingerprint is known and
@@ -512,8 +557,9 @@ impl Console {
         fingerprint: String,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let muted = cx.theme().muted_foreground;
-        let mono = cx.theme().mono_font_family.clone();
+        let p = cx.dtk_palette().clone();
+        let muted = p.text_tips().to_hsla();
+        let warning = p.text_warning().to_hsla();
         let name = entry.name();
         let handle = entry.handle;
         let writer = self.writer.clone();
@@ -522,85 +568,85 @@ impl Console {
         let accept_name = name.clone();
 
         v_flex()
-            .mt_1()
-            .gap_0()
-            .rounded_lg()
+            .mt(px(4.))
+            .gap(px(0.))
+            .rounded(px(8.))
             .border_1()
-            .border_color(cx.theme().warning.opacity(0.5))
+            .border_color(warning.opacity(0.5))
             .overflow_hidden()
             .child(
                 h_flex()
                     .items_center()
-                    .gap_2()
-                    .px_3()
-                    .py_2()
-                    .bg(cx.theme().warning.opacity(0.12))
-                    .text_color(cx.theme().warning)
-                    .child(Icon::new(IconName::ShieldAlert).small())
-                    .child(div().text_sm().child(format!("{name} 请求连接到本机"))),
+                    .gap(px(8.))
+                    .px(px(12.))
+                    .py(px(8.))
+                    .bg(warning.opacity(0.10))
+                    .text_color(warning)
+                    .child(
+                        DtkIcon::from_theme("dialog-warning")
+                            .size(px(16.))
+                            .color(warning),
+                    )
+                    .child(div().text_size(px(14.)).child(format!("{name} 请求连接到本机"))),
             )
             .child(
                 v_flex()
-                    .gap_2()
-                    .p_3()
+                    .gap(px(8.))
+                    .p(px(12.))
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(12.))
                             .text_color(muted)
                             .child("首次连接需要确认一次，确认后自动信任，不再重复询问。请核对对方屏幕上显示的指纹与本机一致："),
                     )
                     .child(
                         div()
-                            .px_3()
-                            .py_2()
-                            .rounded_md()
-                            .bg(cx.theme().secondary)
-                            .text_xs()
-                            .font_family(mono)
+                            .px(px(12.))
+                            .py(px(8.))
+                            .rounded(px(6.))
+                            .bg(p.item_background().to_hsla())
+                            .text_size(px(12.))
+                            .font_family(MONO_FONT)
                             .child(fingerprint.clone()),
                     )
                     .child(
                         h_flex()
-                            .gap_2()
+                            .gap(px(8.))
                             .child(
-                                Button::new(SharedString::from(format!("auth-accept-{handle}")))
-                                    .icon(Icon::new(IconName::ShieldCheck))
-                                    .label("接受并信任")
-                                    .primary()
-                                    .small()
-                                    .on_click(move |_, _, _| {
-                                        if let Some(writer) = &writer {
-                                            writer.send(FrontendRequest::AuthorizeKey(
-                                                accept_name.to_string(),
-                                                fingerprint.clone(),
-                                            ));
-                                        }
-                                    }),
+                                PushButton::suggest(
+                                    SharedString::from(format!("auth-accept-{handle}")),
+                                    "接受并信任",
+                                )
+                                .on_click(move |_, _, _| {
+                                    if let Some(writer) = &writer {
+                                        writer.send(FrontendRequest::AuthorizeKey(
+                                            accept_name.to_string(),
+                                            fingerprint.clone(),
+                                        ));
+                                    }
+                                }),
                             )
                             .child(
-                                Button::new(SharedString::from(format!("auth-decline-{handle}")))
-                                    .label("拒绝")
-                                    .ghost()
-                                    .danger()
-                                    .small()
-                                    .on_click(cx.listener(
-                                        move |this, _: &ClickEvent, _, cx| {
-                                            this.awaiting_auth.remove(&decline_fp);
-                                            this.journal(
-                                                super::logbar::LogLevel::Warn,
-                                                format!("已拒绝「{decline_name}」的连接请求，并断开其现有连接"),
-                                            );
-                                            this.request(FrontendRequest::RejectConnection(
-                                                decline_fp.to_string(),
-                                            ));
-                                            cx.notify();
-                                        },
-                                    )),
+                                PushButton::new(
+                                    SharedString::from(format!("auth-decline-{handle}")),
+                                    "拒绝",
+                                )
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    this.awaiting_auth.remove(&decline_fp);
+                                    this.journal(
+                                        super::logbar::LogLevel::Warn,
+                                        format!("已拒绝「{decline_name}」的连接请求，并断开其现有连接"),
+                                    );
+                                    this.request(FrontendRequest::RejectConnection(
+                                        decline_fp.clone(),
+                                    ));
+                                    cx.notify();
+                                })),
                             ),
                     )
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(12.))
                             .text_color(muted)
                             .child("若你启用了访问密码（config.toml 的 access_password），对方在自己那端输入密码即可直接通过，无需逐台确认。"),
                     ),
@@ -608,49 +654,42 @@ impl Console {
     }
 
     fn render_trust_row(&self, entry: &DeviceEntry, cx: &mut Context<Self>) -> impl IntoElement {
-        let muted = cx.theme().muted_foreground;
+        let p = cx.dtk_palette().clone();
+        let muted = p.text_tips().to_hsla();
         let trusted = self.entry_trust(entry);
         let handle = entry.handle;
+        let tone = if trusted.is_some() {
+            super::success_color(cx)
+        } else {
+            p.text_warning().to_hsla()
+        };
 
-        h_flex()
-            .mt_1()
-            .items_center()
-            .gap_2()
-            .px_3()
-            .py_2()
-            .rounded_lg()
-            .border_1()
-            .border_color(cx.theme().border)
-            .child(
-                div().child(
-                    Icon::new(if trusted.is_some() {
-                        IconName::ShieldCheck
+        Frame::new("trust-row").padding(0.0).child(
+            h_flex()
+                .items_center()
+                .gap(px(10.))
+                .px(px(12.))
+                .py(px(8.))
+                .child(
+                    DtkIcon::from_theme(if trusted.is_some() {
+                        "dialog-ok"
                     } else {
-                        IconName::ShieldAlert
+                        "dialog-warning"
                     })
-                    .small()
-                    .text_color(if trusted.is_some() {
-                        cx.theme().success
-                    } else {
-                        cx.theme().warning
-                    }),
-                ),
-            )
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .child(div().text_sm().child(if trusted.is_some() {
-                        "已信任"
-                    } else {
-                        "未信任"
-                    }))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .truncate()
-                            .child(match trusted {
+                    .size(px(18.))
+                    .color(tone),
+                )
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(div().text_size(px(14.)).child(if trusted.is_some() {
+                            "已信任"
+                        } else {
+                            "未信任"
+                        }))
+                        .child(div().text_size(px(12.)).text_color(muted).truncate().child(
+                            match trusted {
                                 Some((fp, peer)) => match &peer.description {
                                     desc if desc.is_empty() => SharedString::from(format!(
                                         "首次连接时已核对指纹 · {}",
@@ -662,24 +701,26 @@ impl Console {
                                     )),
                                 },
                                 None => "下次连接时需要确认或输入访问密码".into(),
-                            }),
-                    ),
-            )
-            .when(trusted.is_some(), |row| {
-                row.child(
-                    Button::new(SharedString::from(format!("revoke-trust-{handle}")))
-                        .label("撤销信任")
-                        .ghost()
-                        .danger()
-                        .small()
-                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                            let Some(fp) = this.entry_trust_by_handle(handle) else {
-                                return;
-                            };
-                            this.confirm_revoke(fp, window, cx);
-                        })),
+                            },
+                        )),
                 )
-            })
+                .when(trusted.is_some(), |row| {
+                    row.child(
+                        PushButton::warning(
+                            SharedString::from(format!("revoke-trust-{handle}")),
+                            "撤销信任",
+                        )
+                        .on_click(cx.listener(
+                            move |this, _: &ClickEvent, _, cx| {
+                                let Some(fp) = this.entry_trust_by_handle(handle) else {
+                                    return;
+                                };
+                                this.confirm_revoke(fp, cx);
+                            },
+                        )),
+                    )
+                }),
+        )
     }
 
     fn entry_trust_by_handle(&self, handle: ClientHandle) -> Option<String> {
@@ -688,17 +729,18 @@ impl Console {
     }
 
     fn render_device_icon(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = cx.dtk_palette().clone();
         h_flex()
-            .size_10()
+            .size(px(48.))
             .flex_shrink_0()
-            .rounded_lg()
-            .bg(cx.theme().secondary)
+            .rounded(px(10.))
+            .bg(p.obvious_background().to_hsla())
             .items_center()
             .justify_center()
             .child(
-                Icon::new(IconName::Monitor)
-                    .small()
-                    .text_color(cx.theme().secondary_foreground),
+                DtkIcon::from_theme("computer")
+                    .size(px(28.))
+                    .color(p.text().to_hsla()),
             )
     }
 
@@ -708,9 +750,9 @@ impl Console {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         div()
-            .mt_2()
-            .text_xs()
-            .text_color(cx.theme().muted_foreground)
+            .mt(px(6.))
+            .text_size(px(12.))
+            .text_color(cx.dtk_palette().text_tips().to_hsla())
             .child(title.to_string())
     }
 
@@ -721,11 +763,11 @@ impl Console {
         label_color: gpui_kit::Hsla,
     ) -> impl IntoElement {
         h_flex()
-            .gap_3()
-            .text_sm()
+            .gap(px(12.))
+            .text_size(px(14.))
             .child(
                 div()
-                    .w_16()
+                    .w(px(72.))
                     .flex_shrink_0()
                     .text_color(label_color)
                     .child(label.to_string()),
@@ -740,79 +782,58 @@ impl Console {
     ) -> impl IntoElement {
         let online = entry.online();
 
-        let mut row = h_flex().flex_wrap().gap_2().mt_2();
+        let mut row = h_flex().flex_wrap().gap(px(8.)).mt(px(8.));
         if online {
-            row = row.child(
-                Button::new("disconnect-device")
-                    .icon(Icon::new(IconName::Unlink))
-                    .label("断开连接")
-                    .outline()
-                    .small()
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, _cx| {
-                        let Some(entry) = this.selected_entry() else {
-                            return;
-                        };
-                        this.journal(
-                            super::logbar::LogLevel::Info,
-                            format!(
-                                "断开「{}」的所有会话；重新激活或连接前不再自动重拨",
-                                entry.name()
-                            ),
-                        );
-                        this.request(FrontendRequest::Disconnect(entry.handle));
-                    })),
-            );
+            row = row.child(PushButton::new("disconnect-device", "断开连接").on_click(
+                cx.listener(|this, _: &ClickEvent, _, _cx| {
+                    let Some(entry) = this.selected_entry() else {
+                        return;
+                    };
+                    this.journal(
+                        super::logbar::LogLevel::Info,
+                        format!(
+                            "断开「{}」的所有会话；重新激活或连接前不再自动重拨",
+                            entry.name()
+                        ),
+                    );
+                    this.request(FrontendRequest::Disconnect(entry.handle));
+                }),
+            ));
             row = row.child(self.render_edit_button(cx, true));
         } else {
             row = row.child(
-                Button::new("connect-device")
-                    .icon(Icon::new(IconName::RefreshCw))
-                    .label("连接")
-                    .primary()
-                    .small()
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                PushButton::suggest("connect-device", "连接").on_click(cx.listener(
+                    |this, _: &ClickEvent, _, cx| {
                         this.connect_selected(cx);
-                    })),
+                    },
+                )),
             );
             row = row.child(self.render_edit_button(cx, false));
         }
         row = row.child(
-            Button::new("remove-device")
-                .icon(Icon::new(IconName::Trash))
-                .label("移除设备")
-                .ghost()
-                .danger()
-                .small()
-                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+            PushButton::warning("remove-device", "移除设备").on_click(cx.listener(
+                |this, _: &ClickEvent, _, cx| {
                     let Some(entry) = this.selected_entry() else {
                         return;
                     };
-                    this.confirm_remove(entry.handle, window, cx);
-                })),
+                    this.confirm_remove(entry.handle, cx);
+                },
+            )),
         );
-        row.child(
-            Button::new("remote-view")
-                .icon(Icon::new(IconName::Cloud))
-                .label("远程查看")
-                .outline()
-                .small()
-                .disabled(true)
-                .tooltip("云端远程控制即将推出：经云中继查看对端画面。局域网画面查看见上方「画面」开关。"),
-        )
+        row.child(PushButton::new("remote-view", "远程查看（云）").disabled(true))
     }
 
     /// Online the edit action is the primary step (design v2.2); while
     /// a device is offline, connect takes the spotlight instead.
     fn render_edit_button(&self, cx: &mut Context<Self>, primary: bool) -> impl IntoElement {
-        Button::new("edit-device")
-            .icon(Icon::new(IconName::SlidersHorizontal))
-            .label("修改配置")
-            .small()
-            .when(primary, |b| b.primary())
-            .when(!primary, |b| b.outline())
-            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                this.start_edit(window, cx);
-            }))
+        let button = if primary {
+            PushButton::suggest("edit-device", "修改配置")
+        } else {
+            PushButton::new("edit-device", "修改配置")
+        };
+        button.on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+            this.start_edit(window, cx);
+        }))
     }
 
     // ── edit form ────────────────────────────────────────────────────
@@ -822,27 +843,28 @@ impl Console {
             .edit
             .as_ref()
             .expect("render_edit_form without an edit draft");
+        let muted = cx.dtk_palette().text_tips().to_hsla();
 
         v_flex()
-            .p_4()
-            .gap_2()
+            .p(px(20.))
+            .gap(px(8.))
             .child(
                 h_flex()
                     .items_center()
-                    .gap_3()
+                    .gap(px(12.))
                     .child(self.render_device_icon(cx))
                     .child(
                         v_flex()
-                            .min_w_0()
+                            .min_w(px(0.))
                             .child(
                                 div()
-                                    .text_lg()
+                                    .text_size(px(20.))
                                     .child(format!("修改配置 · {}", edit.device_name)),
                             )
                             .child(
                                 div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
+                                    .text_size(px(12.))
+                                    .text_color(muted)
                                     .child("更改会立即重连该设备"),
                             ),
                     ),
@@ -851,19 +873,19 @@ impl Console {
             .child(self.render_edit_card(
                 "设备名称",
                 "留空则自动命名",
-                Input::new(&edit.hostname).small().w(px(320.)),
+                line_edit(&edit.hostname, cx).w(px(320.)),
                 cx,
             ))
             .child(self.render_edit_card(
                 "地址",
                 "IP 地址，多个用逗号分隔",
-                Input::new(&edit.ips).small().w(px(320.)),
+                line_edit(&edit.ips, cx).w(px(320.)),
                 cx,
             ))
             .child(self.render_edit_card(
                 "端口",
                 "UDP 端口",
-                Input::new(&edit.port).small().w(px(120.)),
+                line_edit(&edit.port, cx).w(px(120.)),
                 cx,
             ))
             .child(self.render_edit_card(
@@ -889,32 +911,26 @@ impl Console {
             .child(
                 h_flex()
                     .flex_wrap()
-                    .gap_2()
-                    .mt_2()
+                    .gap(px(8.))
+                    .mt(px(8.))
+                    .items_center()
                     .child(
-                        Button::new("save-edit")
-                            .icon(Icon::new(IconName::Check))
-                            .label("保存")
-                            .primary()
-                            .small()
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        PushButton::suggest("save-edit", "保存").on_click(cx.listener(
+                            |this, _: &ClickEvent, window, cx| {
                                 this.save_edit(window, cx);
-                            })),
+                            },
+                        )),
                     )
-                    .child(
-                        Button::new("cancel-edit")
-                            .label("取消")
-                            .ghost()
-                            .small()
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.edit = None;
-                                cx.notify();
-                            })),
-                    )
+                    .child(PushButton::new("cancel-edit", "取消").on_click(cx.listener(
+                        |this, _: &ClickEvent, _, cx| {
+                            this.edit = None;
+                            cx.notify();
+                        },
+                    )))
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
+                            .text_size(px(12.))
+                            .text_color(cx.dtk_palette().text_tips().to_hsla())
                             .child(format!("当前地址 {}", entry.addr_label())),
                     ),
             )
@@ -929,26 +945,30 @@ impl Console {
         hint: &str,
         control: impl IntoElement,
         cx: &Context<Self>,
-    ) -> Div {
-        let muted = cx.theme().muted_foreground;
-        // Vertical padding matches the device-detail cards (公子: item
-        // 高上下与设备项一致 — measured 57px there vs 67px here at p_3).
-        h_flex()
-            .items_center()
-            .gap_3()
-            .px_3()
-            .py_2()
-            .rounded_lg()
-            .border_1()
-            .border_color(cx.theme().border)
+    ) -> impl IntoElement {
+        let muted = cx.dtk_palette().text_tips().to_hsla();
+        Frame::new(SharedString::from(format!("form-card-{label}")))
+            .padding(0.0)
             .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .child(div().text_sm().child(label.to_string()))
-                    .child(div().text_xs().text_color(muted).child(hint.to_string())),
+                h_flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .px(px(12.))
+                    .py(px(8.))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(div().text_size(px(14.)).child(label.to_string()))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(muted)
+                                    .child(hint.to_string()),
+                            ),
+                    )
+                    .child(control),
             )
-            .child(control)
     }
 
     fn render_position_chips(&self, edit: &EditDraft, cx: &mut Context<Self>) -> impl IntoElement {
@@ -962,21 +982,21 @@ impl Console {
             ("edit-pos-bottomleft", Position::BottomLeft),
             ("edit-pos-bottomright", Position::BottomRight),
         ];
-        let mut row = h_flex().flex_wrap().items_center().gap_2();
+        let mut row = h_flex().flex_wrap().items_center().gap(px(6.));
         for (id, pos) in positions {
             let selected = edit.pos == pos;
+            let button = if selected {
+                PushButton::suggest(id, position_label(pos))
+            } else {
+                PushButton::new(id, position_label(pos))
+            };
             row = row.child(
-                Button::new(id)
-                    .label(position_label(pos))
-                    .small()
-                    .when(selected, |b| b.primary())
-                    .when(!selected, |b| b.ghost())
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        if let Some(edit) = this.edit.as_mut() {
-                            edit.pos = pos;
-                        }
-                        cx.notify();
-                    })),
+                button.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    if let Some(edit) = this.edit.as_mut() {
+                        edit.pos = pos;
+                    }
+                    cx.notify();
+                })),
             );
         }
         row
@@ -987,54 +1007,56 @@ impl Console {
         edit: &EditDraft,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let modes = [
-            ("edit-mode-direct", ConnectMode::Direct, "直连"),
-            ("edit-mode-reverse", ConnectMode::Reverse, "反向外呼"),
-        ];
-        let mut row = h_flex().items_center().gap_2();
-        for (id, mode, label) in modes {
-            let selected = edit.connect_mode == mode;
-            row = row.child(
-                Button::new(id)
-                    .label(label)
-                    .small()
-                    .when(selected, |b| b.primary())
-                    .when(!selected, |b| b.ghost())
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        if let Some(edit) = this.edit.as_mut() {
-                            edit.connect_mode = mode;
-                        }
-                        cx.notify();
-                    })),
-            );
-        }
-        row
+        let modes = [ConnectMode::Direct, ConnectMode::Reverse];
+        let selected = modes
+            .iter()
+            .position(|mode| *mode == edit.connect_mode)
+            .unwrap_or(0);
+        let entity = cx.entity();
+        ButtonBox::new(
+            "edit-connect-mode",
+            vec![
+                ButtonBoxButton::with_label("direct", "直连"),
+                ButtonBoxButton::with_label("reverse", "反向外呼"),
+            ],
+        )
+        .selected(selected)
+        .on_change(move |index, _, cx| {
+            let mode = modes[(*index).min(modes.len() - 1)];
+            entity.update(cx, |this, cx| {
+                if let Some(edit) = this.edit.as_mut() {
+                    edit.connect_mode = mode;
+                }
+                cx.notify();
+            });
+        })
     }
 
     fn render_transport_chips(&self, edit: &EditDraft, cx: &mut Context<Self>) -> impl IntoElement {
-        let modes = [
-            ("edit-transport-auto", TransportMode::Auto, "自动"),
-            ("edit-transport-udp", TransportMode::Udp, "仅 UDP"),
-            ("edit-transport-tcp", TransportMode::Tcp, "仅 TCP"),
-        ];
-        let mut row = h_flex().items_center().gap_2();
-        for (id, mode, label) in modes {
-            let selected = edit.transport == mode;
-            row = row.child(
-                Button::new(id)
-                    .label(label)
-                    .small()
-                    .when(selected, |b| b.primary())
-                    .when(!selected, |b| b.ghost())
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        if let Some(edit) = this.edit.as_mut() {
-                            edit.transport = mode;
-                        }
-                        cx.notify();
-                    })),
-            );
-        }
-        row
+        let modes = [TransportMode::Auto, TransportMode::Udp, TransportMode::Tcp];
+        let selected = modes
+            .iter()
+            .position(|mode| *mode == edit.transport)
+            .unwrap_or(0);
+        let entity = cx.entity();
+        ButtonBox::new(
+            "edit-transport",
+            vec![
+                ButtonBoxButton::with_label("auto", "自动"),
+                ButtonBoxButton::with_label("udp", "仅 UDP"),
+                ButtonBoxButton::with_label("tcp", "仅 TCP"),
+            ],
+        )
+        .selected(selected)
+        .on_change(move |index, _, cx| {
+            let mode = modes[(*index).min(modes.len() - 1)];
+            entity.update(cx, |this, cx| {
+                if let Some(edit) = this.edit.as_mut() {
+                    edit.transport = mode;
+                }
+                cx.notify();
+            });
+        })
     }
 
     /// 输入映射 rows: send-side key-mapping options (the remaining D8-era
@@ -1050,39 +1072,43 @@ impl Console {
 
         let cmd_switch = {
             let entity = entity.clone();
-            Switch::new("edit-command-as-ctrl")
+            SwitchButton::new("edit-command-as-ctrl")
                 .checked(edit.command_as_ctrl)
-                .on_click(move |checked, _, cx| {
-                    entity.update(cx, |this, _| {
+                .on_change(move |checked: &bool, _, cx| {
+                    let checked = *checked;
+                    entity.update(cx, |this, cx| {
                         if let Some(edit) = this.edit.as_mut() {
-                            edit.command_as_ctrl = *checked;
+                            edit.command_as_ctrl = checked;
                         }
+                        cx.notify();
                     });
                 })
-                .small()
         };
         let require_switch = {
             let entity = entity.clone();
-            Switch::new("edit-require-crossing")
+            SwitchButton::new("edit-require-crossing")
                 .checked(edit.require_crossing_modifier)
-                .on_click(move |checked, _, cx| {
-                    entity.update(cx, |this, _| {
+                .on_change(move |checked: &bool, _, cx| {
+                    let checked = *checked;
+                    entity.update(cx, |this, cx| {
                         if let Some(edit) = this.edit.as_mut() {
-                            edit.require_crossing_modifier = *checked;
+                            edit.require_crossing_modifier = checked;
                         }
+                        cx.notify();
                     });
                 })
-                .small()
         };
 
         // The crossing-modifier chips belong to the same option, so they
         // live inside that card instead of a separate bare row.
-        let mut crossing_card = self.render_edit_card(
-            "跨越需按修饰键",
-            "开启后指针须按住所选修饰键才能进入该设备（默认靠边即切）",
-            require_switch,
-            cx,
-        );
+        let mut crossing_card = self
+            .render_edit_card(
+                "跨越需按修饰键",
+                "开启后指针须按住所选修饰键才能进入该设备（默认靠边即切）",
+                require_switch,
+                cx,
+            )
+            .into_any_element();
         if edit.require_crossing_modifier {
             let modifiers = [
                 ("edit-crossing-ctrl", CrossingModifier::Control, "Ctrl"),
@@ -1090,28 +1116,31 @@ impl Console {
                 ("edit-crossing-shift", CrossingModifier::Shift, "Shift"),
                 ("edit-crossing-super", CrossingModifier::Super, "Super"),
             ];
-            let mut row = h_flex().items_center().gap_2().mt_2();
+            let mut row = h_flex().flex_wrap().items_center().gap(px(6.));
             for (id, modifier, label) in modifiers {
                 let selected = edit.crossing_modifier == modifier;
-                row = row.child(
-                    Button::new(id)
-                        .label(label)
-                        .small()
-                        .when(selected, |b| b.primary())
-                        .when(!selected, |b| b.ghost())
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            if let Some(edit) = this.edit.as_mut() {
-                                edit.crossing_modifier = modifier;
-                            }
-                            cx.notify();
-                        })),
-                );
+                let button = if selected {
+                    PushButton::suggest(id, label)
+                } else {
+                    PushButton::new(id, label)
+                };
+                row = row.child(button.on_click(cx.listener(
+                    move |this, _: &ClickEvent, _, cx| {
+                        if let Some(edit) = this.edit.as_mut() {
+                            edit.crossing_modifier = modifier;
+                        }
+                        cx.notify();
+                    },
+                )));
             }
-            crossing_card = crossing_card.child(row);
+            crossing_card = div()
+                .child(crossing_card)
+                .child(div().mt(px(6.)).child(row))
+                .into_any_element();
         }
 
         v_flex()
-            .gap_2()
+            .gap(px(8.))
             .child(self.render_edit_card(
                 "Command→Ctrl",
                 "仅 macOS 发送端：对端收到的 Command 键改按 Control 注入",
@@ -1186,7 +1215,7 @@ impl Console {
         let port = match port_text.parse::<u16>() {
             Ok(port) if port > 0 => port,
             _ => {
-                self.notify_now(Notification::error("端口无效：请输入 1–65535"), cx);
+                self.toast(ToastKind::Error, "端口无效：请输入 1–65535", cx);
                 return;
             }
         };
@@ -1201,8 +1230,9 @@ impl Console {
                 .collect()
         };
         let Ok(ips) = parsed else {
-            self.notify_now(
-                Notification::error("地址无效：请输入合法 IP，多个用逗号分隔"),
+            self.toast(
+                ToastKind::Error,
+                "地址无效：请输入合法 IP，多个用逗号分隔",
                 cx,
             );
             return;
@@ -1275,59 +1305,39 @@ impl Console {
         }
         self.edit = None;
         if changed {
-            self.notify_now(Notification::success("配置已更新"), cx);
+            self.toast(ToastKind::Success, "配置已更新", cx);
         }
         cx.notify();
     }
 
-    /// Remove uses a confirm dialog (design D15: destructive actions
+    /// Remove uses a DTK confirm dialog (design D15: destructive actions
     /// get a second step).
-    fn confirm_remove(&self, handle: ClientHandle, window: &mut Window, cx: &mut Context<Self>) {
+    fn confirm_remove(&mut self, handle: ClientHandle, cx: &mut Context<Self>) {
         let name = self
             .entry(handle)
             .map(|entry| entry.name())
             .unwrap_or_default();
-        let writer = self.writer.clone();
-        window.open_alert_dialog(cx, move |alert, _, _| {
-            let name = name.clone();
-            let writer = writer.clone();
-            alert
-                .title(format!("移除设备「{name}」？"))
-                .description("将删除该设备的全部配置，且无法撤销。")
-                .confirm()
-                .ok_text("移除")
-                .cancel_text("取消")
-                .ok_variant(ButtonVariant::Danger)
-                .on_ok(move |_, _, _| {
-                    if let Some(writer) = &writer {
-                        writer.send(FrontendRequest::Delete(handle));
-                    }
-                    true
-                })
+        self.modal = Some(ModalState::Confirm {
+            title: format!("移除设备「{name}」？").into(),
+            message: "将删除该设备的全部配置，且无法撤销。".into(),
+            ok_text: "移除".into(),
+            danger: true,
+            action: ConfirmAction::RemoveDevice(handle),
         });
+        cx.notify();
     }
 
     /// Revoking trust removes the daemon's authorized-fingerprint
     /// entry (design D15: guarded by a second confirmation).
-    fn confirm_revoke(&self, fingerprint: String, window: &mut Window, cx: &mut Context<Self>) {
-        let writer = self.writer.clone();
-        window.open_alert_dialog(cx, move |alert, _, _| {
-            let fingerprint = fingerprint.clone();
-            let writer = writer.clone();
-            alert
-                .title("撤销信任？")
-                .description("该设备将无法再向本机发送键鼠事件，直至重新授权。")
-                .confirm()
-                .ok_text("撤销信任")
-                .cancel_text("取消")
-                .ok_variant(ButtonVariant::Danger)
-                .on_ok(move |_, _, _| {
-                    if let Some(writer) = &writer {
-                        writer.send(FrontendRequest::RemoveAuthorizedKey(fingerprint.clone()));
-                    }
-                    true
-                })
+    fn confirm_revoke(&mut self, fingerprint: String, cx: &mut Context<Self>) {
+        self.modal = Some(ModalState::Confirm {
+            title: "撤销信任？".into(),
+            message: "该设备将无法再向本机发送键鼠事件，直至重新授权。".into(),
+            ok_text: "撤销信任".into(),
+            danger: true,
+            action: ConfirmAction::RevokeKey(fingerprint),
         });
+        cx.notify();
     }
 
     /// Re-dial an offline device from the detail panel — the same
@@ -1337,8 +1347,9 @@ impl Console {
             return;
         };
         let Some(ip) = entry.dial_ip() else {
-            self.notify_now(
-                Notification::warning("该设备没有可拨号的地址，请先在配置中填写 IP"),
+            self.toast(
+                ToastKind::Warning,
+                "该设备没有可拨号的地址，请先在配置中填写 IP",
                 cx,
             );
             return;
@@ -1351,7 +1362,7 @@ impl Console {
         self.retry_attempts = 1;
         self.spawn_connect_retries(cx);
         self.selected = Some(handle);
-        self.notify_now(Notification::info(format!("正在连接 {ip}:{port}…")), cx);
+        self.toast(ToastKind::Info, format!("正在连接 {ip}:{port}…"), cx);
         cx.notify();
     }
 }

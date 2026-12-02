@@ -7,25 +7,24 @@
 //! state: the daemon's `Position` has no such variant (adding one spans
 //! capture/emulation/frontends and is parked as a product decision), so every
 //! device sits in exactly one slot and dropping onto an occupied one is
-//! rejected with a toast.
+//! rejected with a DTK floating message.
+//!
+//! Styling uses the DTK palette: Highlight marks the active slot edge,
+//! ItemBackground groups the canvas on the Window background.
 
+use dtk_gpui::icons::DtkIcon;
+use dtk_gpui::theme::ActiveDtkTheme;
+use dtk_gpui::widgets::IconButton;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     ClickEvent, Context, Div, Hsla, InteractiveElement, IntoElement, ParentElement, Render,
     SharedString, StatefulInteractiveElement, Styled, Window,
-    assets::IconName,
-    component::{
-        ActiveTheme, Icon, WindowExt,
-        button::{Button, ButtonVariants},
-        h_flex,
-        notification::Notification,
-        v_flex,
-    },
+    component::{h_flex, v_flex},
     div, px,
 };
 use hopdeck_ipc::{ClientHandle, FrontendRequest, Position};
 
-use super::{Console, DeviceEntry, position_label};
+use super::{Console, DeviceEntry, ToastKind, position_label};
 
 /// The value carried from a list row to a canvas slot during a drag:
 /// identity for the drop handler, plus what the floating ghost renders.
@@ -38,19 +37,20 @@ pub(super) struct DeviceDrag {
 
 impl Render for DeviceDrag {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = cx.dtk_palette();
         let fg = if self.online {
-            cx.theme().foreground
+            p.window_text().to_hsla()
         } else {
-            cx.theme().muted_foreground
+            p.text_tips().to_hsla()
         };
         h_flex()
-            .px_2()
-            .py_1()
-            .rounded_sm()
+            .px(px(8.))
+            .py(px(4.))
+            .rounded(px(6.))
             .border_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().background)
-            .text_sm()
+            .border_color(super::fg_overlay(p, 0.16).to_hsla())
+            .bg(p.base().to_hsla())
+            .text_size(px(14.))
             .text_color(fg)
             .shadow_md()
             .child(self.name.clone())
@@ -91,7 +91,12 @@ fn placement_rejection(occupant_count: usize) -> Option<PlacementRejection> {
 /// 52% of the slot edge — approximated with a fixed inset.
 fn edge_bar(pos: Position, color: Hsla) -> Div {
     let vertical = |side_right: bool| {
-        let bar = div().absolute().bg(color).top_3().bottom_3().w_1();
+        let bar = div()
+            .absolute()
+            .bg(color)
+            .top(px(12.))
+            .bottom(px(12.))
+            .w(px(3.));
         if side_right {
             bar.right_0()
         } else {
@@ -99,7 +104,12 @@ fn edge_bar(pos: Position, color: Hsla) -> Div {
         }
     };
     let horizontal = |side_bottom: bool| {
-        let bar = div().absolute().bg(color).left_3().right_3().h_1();
+        let bar = div()
+            .absolute()
+            .bg(color)
+            .left(px(12.))
+            .right(px(12.))
+            .h(px(3.));
         if side_bottom {
             bar.bottom_0()
         } else {
@@ -140,36 +150,37 @@ impl Console {
     /// The layout strip under the device detail: header, then the three
     /// canvas rows (top / mid / bottom).
     pub(super) fn render_layout_canvas(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let muted = cx.theme().muted_foreground;
+        let p = cx.dtk_palette().clone();
+        let muted = p.text_tips().to_hsla();
         v_flex()
             .flex_shrink_0()
-            .gap_2()
-            .px_4()
-            .py_3()
+            .gap(px(8.))
+            .px(px(20.))
+            .py(px(12.))
             .border_t_1()
-            .border_color(cx.theme().border)
+            .border_color(super::fg_overlay(&p, 0.1).to_hsla())
             .child(
                 h_flex()
                     .items_center()
-                    .gap_2()
-                    .child(div().text_xs().text_color(muted).child("屏幕布局"))
+                    .gap(px(8.))
+                    .child(div().text_size(px(12.)).text_color(muted).child("屏幕布局"))
                     .child(
                         h_flex()
                             .flex_1()
                             .justify_end()
-                            .text_xs()
+                            .text_size(px(12.))
                             .text_color(muted)
                             .child("拖入空格设为共享屏 · 四角与四边共 8 个方位"),
                     ),
             )
             .child(
                 v_flex()
-                    .gap_2()
-                    .p_2()
-                    .rounded_md()
+                    .gap(px(8.))
+                    .p(px(8.))
+                    .rounded(px(8.))
                     .border_1()
-                    .border_color(cx.theme().border)
-                    .bg(cx.theme().secondary.opacity(0.35))
+                    .border_color(super::fg_overlay(&p, 0.12).to_hsla())
+                    .bg(p.item_background().to_hsla().opacity(0.35))
                     // Fixed row heights, not flex equalization: flex_1
                     // rows let content pull rows apart (公子: 有设备时
                     // 高度没有保持). 76px × 3 + gaps + padding = 260.
@@ -190,7 +201,7 @@ impl Console {
 
     fn render_mid_row(&self, cx: &mut Context<Self>) -> Div {
         h_flex()
-            .gap_2()
+            .gap(px(8.))
             .items_stretch()
             .child(self.render_slot_cell(Position::Left, cx))
             .child(self.render_host_box(cx))
@@ -211,7 +222,7 @@ impl Console {
     }
 
     fn render_slot_row<const N: usize>(&self, slots: [Position; N], cx: &mut Context<Self>) -> Div {
-        let mut row = h_flex().gap_2().items_stretch();
+        let mut row = h_flex().gap(px(8.)).items_stretch();
         for pos in slots {
             row = row.child(self.render_slot_cell(pos, cx));
         }
@@ -223,38 +234,39 @@ impl Console {
         match self.clients.iter().find(|client| client.config.pos == pos) {
             Some(entry) => div()
                 .flex_1()
-                .min_w_0()
+                .min_w(px(0.))
                 .child(self.render_placed_box(entry, cx)),
             None => div()
                 .flex_1()
-                .min_w_0()
+                .min_w(px(0.))
                 .child(self.render_dropzone(pos, cx)),
         }
     }
 
     fn render_dropzone(&self, pos: Position, cx: &mut Context<Self>) -> impl IntoElement {
-        let accent = cx.theme().accent;
+        let p = cx.dtk_palette().clone();
+        let accent = p.highlight().to_hsla();
         // Same skeleton — and the same cell size — as the host box
         // (公子: 九宫格框始终保持与本机同宽高): dashed accent marks the
         // cell as free, solid accent on hover.
         h_flex()
             .h_full()
             .w_full()
-            .min_w_0()
+            .min_w(px(0.))
             .items_center()
             .justify_center()
-            .rounded_md()
+            .rounded(px(6.))
             .border_1()
             .border_dashed()
             .border_color(accent.opacity(0.45))
-            .bg(cx.theme().secondary)
-            .text_xs()
-            .text_color(cx.theme().muted_foreground)
+            .bg(p.base().to_hsla())
+            .text_size(px(12.))
+            .text_color(p.text_tips().to_hsla())
             .drag_over::<DeviceDrag>(move |style, _, _, _| {
                 style
                     .border_color(accent)
                     .text_color(accent)
-                    .bg(accent.opacity(0.1))
+                    .bg(accent.opacity(0.10))
             })
             .on_drop(cx.listener(move |this, drag: &DeviceDrag, window, cx| {
                 this.place_device(drag.handle, pos, window, cx);
@@ -268,18 +280,19 @@ impl Console {
     }
 
     fn render_placed_box(&self, entry: &DeviceEntry, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = cx.dtk_palette().clone();
         let handle = entry.handle;
         let pos = entry.config.pos;
         let online = entry.online();
         let active = entry.state.active;
         let name = entry.name();
         let fg = if online {
-            cx.theme().foreground
+            p.window_text().to_hsla()
         } else {
-            cx.theme().muted_foreground
+            p.text_tips().to_hsla()
         };
-        let muted = cx.theme().muted_foreground;
-        let accent = cx.theme().accent;
+        let muted = p.text_tips().to_hsla();
+        let accent = p.highlight().to_hsla();
         let mut sub = entry.addr_label().to_string();
         if !online {
             sub.push_str(" · 离线");
@@ -293,17 +306,17 @@ impl Console {
             .id(("layout-slot", handle))
             .h_full()
             .flex_1()
-            .min_w_0()
+            .min_w(px(0.))
             .items_center()
             .justify_center()
-            .gap_0p5()
-            .px_3()
+            .gap(px(2.))
+            .px(px(12.))
             .relative()
             .overflow_hidden()
-            .rounded_md()
+            .rounded(px(6.))
             .border_1()
             .border_color(accent.opacity(0.5))
-            .bg(cx.theme().secondary)
+            .bg(p.base().to_hsla())
             .when(!online || !active, |box_| box_.opacity(0.6))
             .cursor_pointer()
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -318,7 +331,7 @@ impl Console {
                 div()
                     .max_w_full()
                     .text_center()
-                    .text_sm()
+                    .text_size(px(14.))
                     .text_color(fg)
                     .truncate()
                     .child(name),
@@ -327,7 +340,7 @@ impl Console {
                 div()
                     .max_w_full()
                     .text_center()
-                    .text_xs()
+                    .text_size(px(12.))
                     .text_color(muted)
                     .truncate()
                     .child(sub),
@@ -335,9 +348,9 @@ impl Console {
             .child(edge_bar(
                 pos,
                 if active {
-                    cx.theme().success
+                    super::success_color(cx)
                 } else {
-                    cx.theme().muted_foreground
+                    p.placeholder_text().to_hsla()
                 },
             ))
             .child(self.render_slot_action(entry, cx))
@@ -350,15 +363,18 @@ impl Console {
     /// back onto any free slot.
     fn render_slot_action(&self, entry: &DeviceEntry, cx: &mut Context<Self>) -> impl IntoElement {
         let handle = entry.handle;
+        let p = cx.dtk_palette();
 
-        div().absolute().top_1().right_1().child(
-            Button::new(("layout-remove", handle))
-                .icon(Icon::new(IconName::X))
-                .ghost()
-                .tooltip("移出布局")
-                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    this.remove_from_layout(handle, window, cx);
-                })),
+        div().absolute().top(px(4.)).right(px(4.)).child(
+            IconButton::new(
+                ("layout-remove", handle),
+                DtkIcon::from_theme("window-close")
+                    .size(px(12.))
+                    .color(p.text_tips().to_hsla()),
+            )
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.remove_from_layout(handle, cx);
+            })),
         )
     }
 
@@ -366,12 +382,7 @@ impl Console {
     /// capture barrier is armed for an unplaced client, so this
     /// supersedes the old deactivate-then-restore dance (D26① was a
     /// workaround for the Position enum having no off-canvas value).
-    fn remove_from_layout(
-        &mut self,
-        handle: ClientHandle,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn remove_from_layout(&mut self, handle: ClientHandle, cx: &mut Context<Self>) {
         let Some(entry) = self.entry(handle) else {
             return;
         };
@@ -392,25 +403,32 @@ impl Console {
             super::logbar::LogLevel::Info,
             format!("布局移出：「{name}」（未布置，可再拖入任意空格）"),
         );
-        window.push_notification(Notification::info(format!("「{name}」已移出布局")), cx);
+        self.toast(ToastKind::Info, format!("「{name}」已移出布局"), cx);
     }
 
     fn render_host_box(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let fg = cx.theme().secondary_foreground;
+        let p = cx.dtk_palette().clone();
+        let fg = p.window_text().to_hsla();
         v_flex()
             .h_full()
             .flex_1()
             .items_center()
             .justify_center()
-            .gap_0p5()
-            .rounded_md()
+            .gap(px(2.))
+            .rounded(px(6.))
             .border_1()
-            .border_color(cx.theme().accent)
-            .bg(cx.theme().secondary)
-            .child(div().text_xs().text_color(fg).truncate().child("本机屏幕"))
+            .border_color(p.highlight().to_hsla())
+            .bg(p.base().to_hsla())
             .child(
                 div()
-                    .text_sm()
+                    .text_size(px(12.))
+                    .text_color(fg)
+                    .truncate()
+                    .child("本机屏幕"),
+            )
+            .child(
+                div()
+                    .text_size(px(14.))
                     .text_color(fg)
                     .truncate()
                     .child(self.self_hostname.clone()),
@@ -419,15 +437,13 @@ impl Console {
 
     /// Place (or move) a device onto a slot: guarded by capacity, sent
     /// to the daemon as `UpdatePosition`, echoed back through the usual
-    /// `State` event. Toasts go through `window.push_notification`
-    /// directly: drop listeners already run inside a window update, and
-    /// a re-entrant `window.update` (what `notify_now` does for the
-    /// window-less feed callbacks) gets swallowed there.
+    /// `State` event. Toasts go through the DTK message stack, which is
+    /// an entity and needs no `&mut Window`.
     fn place_device(
         &mut self,
         handle: ClientHandle,
         pos: Position,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(entry) = self.entry(handle) else {
@@ -453,12 +469,9 @@ impl Console {
                         occupant
                     ),
                 );
-                window.push_notification(
-                    Notification::warning(format!(
-                        "{}已有「{}」，先移出再放置",
-                        position_label(pos),
-                        occupant
-                    )),
+                self.toast(
+                    ToastKind::Warning,
+                    format!("{}已有「{}」，先移出再放置", position_label(pos), occupant),
                     cx,
                 );
             }
@@ -479,8 +492,9 @@ impl Console {
                     super::logbar::LogLevel::Info,
                     format!("布局：{name} → {}", position_label(pos)),
                 );
-                window.push_notification(
-                    Notification::success(format!("「{name}」已放到{}", position_label(pos))),
+                self.toast(
+                    ToastKind::Success,
+                    format!("「{name}」已放到{}", position_label(pos)),
                     cx,
                 );
             }

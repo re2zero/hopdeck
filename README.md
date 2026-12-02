@@ -168,6 +168,12 @@ cargo build --release -p hopdeck-console
 sudo cp target/release/hopdeck target/release/hopdeck-console /usr/local/bin/
 ```
 
+The console's UI toolkit (`dtk-gpui`) is a git dependency pinned by revision.
+The manifest currently references it over SSH
+(`ssh://git@github.com/re2zero/dtk-gpui.git`), so a console build needs Git
+SSH access to GitHub — pre-fetch it once with `cargo fetch` while your SSH
+agent is loaded.
+
 ### Building a .deb (Debian / Ubuntu / UOS):
 ```sh
 # builds both release binaries (unless --skip-build) and stages the package
@@ -324,6 +330,12 @@ nix develop
 
 Running `hopdeck` without arguments starts the daemon and opens the GPUI control
 console (`hopdeck-console`, which must sit next to the `hopdeck` binary).
+
+The console is rendered with [dtk-gpui](https://github.com/re2zero/dtk-gpui),
+DTK-styled widgets on top of GPUI. It follows the DTK palette and size mode
+(light/dark switchable from the titlebar menu); `HOPDECK_CONSOLE_THEME=dark`
+starts it in dark mode. The dependency is pinned by git revision in
+`apps/hopdeck-console/Cargo.toml`.
 
 Peers are discovered over mDNS, or added by hostname/IP in the console. On the
 first connection both machines show the same fingerprint; accepting it trusts

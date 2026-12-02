@@ -1,15 +1,16 @@
 //! Console window: device list, device detail and the status bar.
 //!
-//! The frame is the fixed-height shell (design D16) fed by live daemon
-//! state. Increment 2 added search direct-connect, the editable device
-//! detail and live list badges; increment 3 adds the authorization
-//! flow (connection-attempt dialog, inline trust state); increment 5
-//! adds the settings overlay (self info + per-trusted-peer sharing
-//! options); increment 6 adds the interactive layout canvas: device
-//! rows drag onto the six layout slots (`layout.rs`); increment 7 adds
-//! the debug log bar: a ring-buffer log sink fed by a console-side
-//! journal plus the `log` facade, rendered above the status bar
-//! (`logbar.rs`).
+//! The window shell and every control come from **dtk-gpui** (the DTK
+//! widget library consumed as a git dependency): `WindowFrame` +
+//! `Titlebar` are the DMainWindow chrome, `PushButton`/`IconButton`/
+//! `SwitchButton`/`ButtonBox`/`Dialog`/`MessageManager` cover the
+//! controls. The daemon-facing state machine below is unchanged — only
+//! the presentation layer moved from gpui-kit's shadcn look to DTK.
+//!
+//! Layout: the frame is the fixed-height shell (design D16) fed by live
+//! daemon state. Device rows drag onto the eight layout slots
+//! (`layout.rs`); the debug log bar (`logbar.rs`) sits above the status
+//! bar; settings is a full page (`settings.rs`).
 
 mod demo;
 mod detail;
@@ -24,22 +25,23 @@ mod video;
 pub(crate) mod window_deco;
 
 use crate::ipc::{FeedEvent, RequestWriter};
+use dtk_gpui::icons::DtkIcon;
+use dtk_gpui::theme::ActiveDtkTheme;
+use dtk_gpui::widgets::{
+    Dialog, DialogButton, IconButton, MENU_FONT_SIZE, MessageManager, MessageManagerState,
+    MessageSpec, TAB_FONT_FAMILY, Titlebar, TitlebarMenu, TitlebarMenuItem, WindowFrame,
+    default_window_buttons, item_background_hover, line_edit, measure_text_width,
+    menu_width_for_items_for, search_edit, titlebar_height_for, titlebar_icon_size_for,
+    titlebar_right_width, window_button_size_for, window_is_screen_filled,
+};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyWindowHandle, AppContext, ClickEvent, Context, Div, Entity, Hsla, InteractiveElement,
-    IntoElement, ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement,
-    Styled, TestSupportExt, Window,
-    assets::IconName,
-    component::{
-        ActiveTheme, Icon, Selectable, Sizable, TitleBar, WindowExt,
-        button::{Button, ButtonVariants},
-        h_flex,
-        input::{Input, InputEvent, InputState},
-        notification::Notification,
-        status_bar::StatusBar,
-        v_flex,
-    },
-    div,
+    AnyWindowHandle, AppContext, ClickEvent, Context, Div, Entity, FontWeight, Hsla,
+    InteractiveElement, IntoElement, ParentElement, Render, SharedString,
+    StatefulInteractiveElement, Styled, TestSupportExt, Window,
+    component::input::{InputEvent, InputState},
+    component::{h_flex, v_flex},
+    div, point, px, rgba,
 };
 
 use self::detail::latency_label;
@@ -52,6 +54,13 @@ use hopdeck_ipc::{
 };
 use std::collections::HashMap;
 use std::net::IpAddr;
+
+/// The window title shared by the titlebar and the WM.
+pub(crate) const WINDOW_TITLE: &str = "HopDeck 桌联";
+/// DTK application font (the library's oracle font).
+pub(super) const UI_FONT: &str = "Noto Sans CJK SC";
+/// Monospace font for fingerprints, addresses and logs.
+pub(super) const MONO_FONT: &str = "Noto Sans Mono CJK SC";
 
 /// The whole console window state. Device data is the daemon's mirror:
 /// every field here comes from a `FrontendEvent`.
@@ -77,11 +86,6 @@ pub struct Console {
     /// retries while the user is deciding (or just declined) don't
     /// re-open the dialog every couple of seconds.
     last_auth_prompt: Option<(String, std::time::Instant)>,
-    /// Fingerprint of the authorization dialog currently on screen.
-    /// Tracked so an authorization made outside this frontend (CLI or
-    /// another console) can close the stale dialog; the dialog's
-    /// `on_close` clears it for every other dismissal path.
-    auth_dialog_fingerprint: Option<String>,
     /// Fingerprints parked at the daemon's authorization gate, with
     /// the most recent knock time (design D15's 待认证 state). The
     /// daemon re-fires `ConnectionAttempt` while the peer retries, so
@@ -97,7 +101,7 @@ pub struct Console {
     /// controlled peer's desktop currently accepts input. The daemon
     /// replays the whole map on `Sync`, so reconnects self-heal.
     remote_hosts: HashMap<String, RemoteHostState>,
-    /// Whether the settings overlay (design D15) is open.
+    /// Whether the settings page (design D15) is open.
     settings_open: bool,
     /// The open settings page (design v2.2's five-entry nav).
     settings_tab: self::settings::SettingsTab,
@@ -105,7 +109,7 @@ pub struct Console {
     /// pushed by the daemon's `Sync`).
     self_fingerprint: Option<String>,
     /// Reusable description input for the authorization dialog (the
-    /// dialog is opened from window-less contexts, so the input lives
+    /// dialog is rendered from window-less contexts, so the input lives
     /// on the console).
     auth_desc: Entity<InputState>,
     /// Reusable password input for the access-password dialog (same
@@ -124,13 +128,30 @@ pub struct Console {
     emulation_backend: Option<String>,
     self_hostname: SharedString,
     search: Entity<InputState>,
+    /// Titlebar ☰ menu open state and its 主题 submenu.
+    menu_open: bool,
+    menu_submenu: Option<usize>,
+    /// DTK modal: authorization / password / destructive confirm.
+    modal: Option<ModalState>,
+    /// DTK floating messages (DFloatingMessage stack).
+    messages: Entity<MessageManagerState>,
     /// Debug log bar (design D14⑦): open/closed, the facade capture
     /// level, the shared ring buffer and its poll bookkeeping.
     debug_open: bool,
     log_level: LogLevel,
     log_sink: LogSink,
     log_gen_seen: std::cell::Cell<u64>,
-    log_scroll: ScrollHandle,
+    log_scroll: gpui_kit::ScrollHandle,
+    /// Device-detail scroll state plus the identity it belongs to
+    /// `(handle, editing)`. Rendering with a different identity resets
+    /// the offset, so switching devices or opening the editor starts
+    /// at the top.
+    detail_scroll: gpui_kit::ScrollHandle,
+    detail_scroll_key: Option<(ClientHandle, bool)>,
+    /// Settings pane scroll state plus the tab it belongs to; a tab
+    /// change resets the offset.
+    settings_scroll: gpui_kit::ScrollHandle,
+    settings_scroll_tab: Option<self::settings::SettingsTab>,
     /// Screen view (M3a increment ④): the daemon's video-channel mirror
     /// plus the local frame buffer fed by the video feed socket.
     video: video::VideoView,
@@ -139,9 +160,44 @@ pub struct Console {
     /// at all. The settings switch renders from this echo, so a
     /// dropped send just leaves the switch unmoved.
     video_share_enabled: bool,
-    /// Window access for notifications and input edits outside event
-    /// handlers (subscribe callbacks have no `&mut Window`).
+    /// Window access for input edits outside event handlers.
     window: AnyWindowHandle,
+}
+
+/// In-window DTK dialog. Dialogs are part of the view tree (the
+/// library has no separate OS dialog window), so the active one is
+/// plain console state.
+#[derive(Clone)]
+pub(super) enum ModalState {
+    /// An unauthorized peer knocked: ask the user once per cooldown.
+    AuthRequest { fingerprint: String },
+    /// The peer we dialed challenged us for its access password.
+    AccessPassword { addr: IpAddr },
+    /// Destructive confirmation (remove / revoke).
+    Confirm {
+        title: SharedString,
+        message: SharedString,
+        ok_text: SharedString,
+        danger: bool,
+        action: ConfirmAction,
+    },
+}
+
+/// What a confirmation dialog does when accepted.
+#[derive(Clone)]
+pub(super) enum ConfirmAction {
+    RemoveDevice(ClientHandle),
+    RevokeKey(String),
+    RevokeAll(Vec<String>),
+}
+
+/// Message severity for the DTK floating-message stack.
+#[derive(Clone, Copy)]
+pub(super) enum ToastKind {
+    Error,
+    Warning,
+    Success,
+    Info,
 }
 
 enum FeedState {
@@ -307,6 +363,7 @@ impl Console {
             cx.new(|cx| InputState::new(window, cx).placeholder("备注名，如 书房笔记本"));
         let auth_password = cx.new(|cx| InputState::new(window, cx).placeholder("访问密码"));
         let port_input = cx.new(|cx| InputState::new(window, cx).placeholder("如 4242，留空不动"));
+        let messages = cx.new(|_| MessageManagerState::new());
 
         let self_hostname = hostname::get()
             .map(|h| h.to_string_lossy().into_owned())
@@ -324,7 +381,6 @@ impl Console {
             retry_attempts: 0,
             retry_loop_running: false,
             last_auth_prompt: None,
-            auth_dialog_fingerprint: None,
             awaiting_auth: HashMap::new(),
             edit: None,
             authorized: HashMap::new(),
@@ -342,11 +398,19 @@ impl Console {
             emulation_backend: None,
             self_hostname: self_hostname.into(),
             search,
+            menu_open: false,
+            menu_submenu: None,
+            modal: None,
+            messages,
             debug_open: false,
             log_level,
             log_sink,
             log_gen_seen: std::cell::Cell::new(0),
-            log_scroll: ScrollHandle::new(),
+            log_scroll: gpui_kit::ScrollHandle::new(),
+            detail_scroll: gpui_kit::ScrollHandle::new(),
+            detail_scroll_key: None,
+            settings_scroll: gpui_kit::ScrollHandle::new(),
+            settings_scroll_tab: None,
             video: video::VideoView::new(video_tx),
             video_share_enabled: false,
             window: window.window_handle(),
@@ -397,6 +461,8 @@ impl Console {
                 self.awaiting_auth.clear();
                 self.settings_open = false;
                 self.self_fingerprint = None;
+                self.modal = None;
+                self.menu_open = false;
                 self.video.reset();
             }
             FeedEvent::Daemon(event) => self.apply_daemon_event(*event, cx),
@@ -552,7 +618,7 @@ impl Console {
             }
             FrontendEvent::Error(message) => {
                 self.journal(LogLevel::Error, format!("服务错误：{message}"));
-                self.notify_now(Notification::error(message), cx);
+                self.toast(ToastKind::Error, message, cx);
             }
             FrontendEvent::RemoteHostState {
                 fingerprint, state, ..
@@ -568,10 +634,9 @@ impl Console {
                                 LogLevel::Warn,
                                 format!("{name} 屏幕已锁定：输入不会到达对方桌面"),
                             );
-                            self.notify_now(
-                                Notification::warning(format!(
-                                    "「{name}」屏幕已锁定：解锁前请勿输入密码"
-                                )),
+                            self.toast(
+                                ToastKind::Warning,
+                                format!("「{name}」屏幕已锁定：解锁前请勿输入密码"),
                                 cx,
                             );
                         }
@@ -628,15 +693,10 @@ impl Console {
         // Another dialog is already up (the access-password prompt, a
         // remove confirmation): the knock stays in `awaiting_auth` and
         // the peer's next retry re-asks once the dialog is gone.
-        let dialog_free = self
-            .window
-            .update(cx, |_, window, cx| !window.has_active_dialog(cx))
-            .unwrap_or(false);
-        if !dialog_free {
+        if self.modal.is_some() {
             return;
         }
         self.last_auth_prompt = Some((fingerprint.clone(), std::time::Instant::now()));
-        self.auth_dialog_fingerprint = Some(fingerprint.clone());
         self.journal(
             LogLevel::Info,
             format!(
@@ -644,55 +704,12 @@ impl Console {
                 short_fingerprint(&fingerprint)
             ),
         );
-        let writer = self.writer.clone();
         let input = self.auth_desc.clone();
         let window = self.window;
-        let entity = cx.entity();
         let _ = window.update(cx, move |_, window, cx| {
             input.update(cx, |state, cx| state.set_value("", window, cx));
-            window.open_alert_dialog(cx, move |alert, _, _| {
-                let close_entity = entity.clone();
-                let close_fingerprint = fingerprint.clone();
-                let fingerprint = fingerprint.clone();
-                let writer = writer.clone();
-                let input = input.clone();
-                alert
-                    .title("远程设备请求连接")
-                    .description(format!(
-                        "指纹 {}。确认后该设备可向本机发送键鼠事件；指纹仅在此次核对。",
-                        short_fingerprint(&fingerprint)
-                    ))
-                    .child(Input::new(&input).small())
-                    .confirm()
-                    .ok_text("允许连接")
-                    .cancel_text("忽略")
-                    .on_ok(move |_, _, cx| {
-                        let desc = input.read(cx).value().trim().to_string();
-                        let desc = if desc.is_empty() {
-                            "已授权设备".to_string()
-                        } else {
-                            desc
-                        };
-                        if let Some(writer) = &writer {
-                            writer.send(FrontendRequest::AuthorizeKey(desc, fingerprint.clone()));
-                        }
-                        true
-                    })
-                    .on_cancel(|_, _, _| true)
-                    // Every dismissal path (ok, cancel, Escape) clears
-                    // the tracking field, so a later `close_dialog`
-                    // never targets an unrelated dialog.
-                    .on_close(move |_, _, cx| {
-                        close_entity.update(cx, |this, _| {
-                            if this.auth_dialog_fingerprint.as_deref()
-                                == Some(close_fingerprint.as_str())
-                            {
-                                this.auth_dialog_fingerprint = None;
-                            }
-                        });
-                    })
-            });
         });
+        self.modal = Some(ModalState::AuthRequest { fingerprint });
     }
 
     /// An authorization made outside this frontend (CLI request, another
@@ -700,13 +717,14 @@ impl Console {
     /// daemon echoes the updated authorized map, so close the stale
     /// dialog instead of making the user dismiss it by hand.
     fn auto_close_authorized_dialog(&mut self, cx: &mut Context<Self>) {
-        let Some(fingerprint) = self.auth_dialog_fingerprint.clone() else {
+        let Some(ModalState::AuthRequest { fingerprint }) = &self.modal else {
             return;
         };
-        if !self.authorized.contains_key(&fingerprint) {
+        if !self.authorized.contains_key(fingerprint) {
             return;
         }
-        self.auth_dialog_fingerprint = None;
+        let fingerprint = fingerprint.clone();
+        self.modal = None;
         self.journal(
             LogLevel::Info,
             format!(
@@ -714,9 +732,7 @@ impl Console {
                 short_fingerprint(&fingerprint)
             ),
         );
-        let _ = self
-            .window
-            .update(cx, |_, window, cx| window.close_dialog(cx));
+        cx.notify();
     }
 
     /// The peer we dialed wants the access password (session admission
@@ -724,47 +740,19 @@ impl Console {
     /// challenge — the daemon re-fires `PasswordRequired` only when a
     /// fresh challenge is actually open, so no cooldown is needed here.
     fn prompt_access_password(&mut self, addr: IpAddr, cx: &mut Context<Self>) {
-        if self.writer.is_none() {
+        if self.writer.is_none() || self.modal.is_some() {
             return;
         }
         self.journal(
             LogLevel::Info,
             format!("访问密码：{addr} 需要密码（等待输入）"),
         );
-        let writer = self.writer.clone();
         let input = self.auth_password.clone();
         let window = self.window;
         let _ = window.update(cx, move |_, window, cx| {
-            if window.has_active_dialog(cx) {
-                return;
-            }
             input.update(cx, |state, cx| state.set_value("", window, cx));
-            window.open_alert_dialog(cx, move |alert, _, _| {
-                let addr = addr;
-                let writer = writer.clone();
-                let input = input.clone();
-                alert
-                    .title("对方需要访问密码")
-                    .description(format!(
-                        "设备 {addr} 开启了访问密码。输入后本次会话放行；不落入对方的持久授权。"
-                    ))
-                    .child(Input::new(&input).small())
-                    .confirm()
-                    .ok_text("发送密码")
-                    .cancel_text("取消")
-                    .on_ok(move |_, _, cx| {
-                        let password = input.read(cx).value().to_string();
-                        if !password.is_empty() {
-                            if let Some(writer) = &writer {
-                                writer
-                                    .send(FrontendRequest::SubmitAccessPassword { addr, password });
-                            }
-                        }
-                        true
-                    })
-                    .on_cancel(|_, _, _| true)
-            });
         });
+        self.modal = Some(ModalState::AccessPassword { addr });
     }
 
     /// Auto-select the device a direct-connect was sent to, so the new
@@ -819,12 +807,26 @@ impl Console {
         }
     }
 
-    /// Surface a toast even though subscribe/feed callbacks carry no
-    /// `&mut Window`.
-    fn notify_now(&self, note: Notification, cx: &mut Context<Self>) {
-        let _ = self.window.update(cx, |_, window, cx| {
-            window.push_notification(note, cx);
-        });
+    /// Push a DTK floating message (DFloatingMessage) onto the stack.
+    /// Feed callbacks carry no `&mut Window`, but the message manager is
+    /// an entity, so this needs only the console context.
+    pub(super) fn toast(
+        &self,
+        kind: ToastKind,
+        message: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        let icon = match kind {
+            ToastKind::Error => "dialog-error",
+            ToastKind::Warning => "dialog-warning",
+            ToastKind::Success => "dialog-ok",
+            ToastKind::Info => "dialog-information",
+        };
+        dtk_gpui::widgets::send_message(
+            &self.messages,
+            MessageSpec::transient(message).icon(icon),
+            cx,
+        );
     }
 
     fn clear_search(&self, cx: &mut Context<Self>) {
@@ -851,16 +853,17 @@ impl Console {
         }
 
         let Some((ip, port)) = parse_direct_address(&query) else {
-            self.notify_now(
-                Notification::warning(format!(
+            self.toast(
+                ToastKind::Warning,
+                format!(
                     "未找到匹配「{query}」的设备，它也不是有效地址（如 192.168.1.10 或 192.168.1.10:{DEFAULT_PORT}）"
-                )),
+                ),
                 cx,
             );
             return;
         };
         if self.writer.is_none() {
-            self.notify_now(Notification::error("服务未连接，无法发起连接请求"), cx);
+            self.toast(ToastKind::Error, "服务未连接，无法发起连接请求", cx);
             return;
         }
         self.request(FrontendRequest::ConnectTo(ip, port));
@@ -869,8 +872,9 @@ impl Console {
         self.retrying = Some((ip, port));
         self.retry_attempts = 1;
         self.spawn_connect_retries(cx);
-        self.notify_now(
-            Notification::info(format!("正在向 {ip}:{port} 发起连接请求，等待对方确认…")),
+        self.toast(
+            ToastKind::Info,
+            format!("正在向 {ip}:{port} 发起连接请求，等待对方确认…"),
             cx,
         );
         self.clear_search(cx);
@@ -940,74 +944,345 @@ impl Console {
         &self,
         visible: &[DeviceEntry],
         resize_zones: Option<gpui_kit::AnyElement>,
-        client_decorated: bool,
+        maximized: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let own_controls = needs_own_window_controls(client_decorated);
-        v_flex()
+        let p = cx.dtk_palette().clone();
+        let size_mode = cx.dtk_theme().size_mode();
+        let titlebar = Titlebar::new("console-titlebar")
+            .icon(
+                DtkIcon::from_theme("preferences-system")
+                    .size(px(titlebar_icon_size_for(size_mode) as f32)),
+            )
+            .title(WINDOW_TITLE)
+            .buttons(default_window_buttons(true))
+            .maximized(maximized)
+            .separator_visible(true)
+            .on_menu({
+                let entity = cx.entity();
+                move |_, cx| {
+                    entity.update(cx, |this, cx| {
+                        if !this.menu_open {
+                            let id: gpui_kit::ElementId = "console-titlebar-menu".into();
+                            TitlebarMenu::reset_hover_flags(&id, &menu_items(cx), cx);
+                        }
+                        this.menu_open = !this.menu_open;
+                        this.menu_submenu = None;
+                        cx.notify();
+                    });
+                }
+            })
+            .on_min(|window, _| window.minimize_window())
+            .on_max(|window, _| window.zoom_window())
+            .on_close(|window, _| window.remove_window())
+            .on_double_click(|window, _| window.zoom_window());
+
+        let body = if self.settings_open {
+            self.render_settings_page(cx).into_any_element()
+        } else {
+            h_flex()
+                .flex_1()
+                .min_h_0()
+                .items_stretch()
+                .child(self.render_device_panel(visible, cx))
+                .child(self.render_detail_panel(cx))
+                .into_any_element()
+        };
+
+        let mut root = div()
+            .relative()
             .size_full()
-            .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
-            // Bare drag strip: the window manager already identifies the
-            // app (公子: 标题没必要). `TitleBar` appends its own
-            // minimize/maximize/close under client-side decorations; our
-            // set is only the X11 fallback where gpui chose server
-            // decorations and `window_deco` removed the WM title bar.
-            .child(TitleBar::new().when(own_controls, |bar| {
-                bar.child(
-                    h_flex()
-                        .ml_auto()
-                        .items_center()
-                        .gap_1()
-                        .pr_2()
-                        .child(
-                            Button::new("win-minimize")
-                                .icon(Icon::new(IconName::WindowMinimize))
-                                .ghost()
-                                .on_click(cx.listener(|_, _: &ClickEvent, window, _| {
-                                    window.minimize_window();
-                                })),
-                        )
-                        .child(
-                            Button::new("win-maximize")
-                                .icon(Icon::new(IconName::WindowMaximize))
-                                .ghost()
-                                .on_click(cx.listener(|_, _: &ClickEvent, window, _| {
-                                    window.zoom_window();
-                                })),
-                        )
-                        .child(
-                            Button::new("win-close")
-                                .icon(Icon::new(IconName::X))
-                                .ghost()
-                                .on_click(cx.listener(|_, _: &ClickEvent, window, _| {
-                                    window.remove_window();
-                                })),
-                        ),
-                )
-            }))
-            .child(self.render_main(visible, cx))
+            .flex()
+            .flex_col()
+            .bg(p.window().to_hsla())
+            .text_color(p.window_text().to_hsla())
+            .font_family(UI_FONT)
+            .font_weight(FontWeight::MEDIUM)
+            .child(titlebar)
+            .child(body)
             .when(self.debug_open, |shell| {
                 shell.child(self.render_log_bar(cx))
             })
-            .child(self.render_status_bar(cx))
-            // Painted last so the edge bands sit above all content.
-            .when_some(resize_zones, |shell, zones| shell.child(zones))
+            .child(self.render_status_bar(cx));
+
+        if self.menu_open {
+            root = root.child(self.render_titlebar_menu(window, cx));
+        }
+        if let Some(modal) = self.render_modal(window, cx) {
+            root = root.child(modal);
+        }
+        // Painted last: DTK floating messages sit above every layer.
+        root = root.child(MessageManager::new("console-messages", &self.messages));
+        // Painted after the messages so the bands stay hittable when the
+        // WM frame was stripped (win_resize edges).
+        root = root.when_some(resize_zones, |shell, zones| shell.child(zones));
+        root
     }
 
-    fn render_main(&self, visible: &[DeviceEntry], cx: &mut Context<Self>) -> impl IntoElement {
-        // Settings is a page, not an overlay (公子: 避免浮层 hover 泄漏
-        // 到背后的设备行): the two-pane area is swapped out entirely.
-        if self.settings_open {
-            return self.render_settings_page(cx).into_any_element();
-        }
-        h_flex()
-            .flex_1()
-            .min_h_0()
-            .items_stretch()
-            .child(self.render_device_panel(visible, cx))
-            .child(self.render_detail_panel(cx))
-            .into_any_element()
+    /// The titlebar ☰ menu: 设置 / 主题 ›（浅色·深色）/ 退出.
+    fn render_titlebar_menu(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let size_mode = cx.dtk_theme().size_mode();
+        let items = menu_items(cx);
+        let menu_width = menu_width_for_items_for(
+            size_mode,
+            items
+                .iter()
+                .map(|item| (item.label().as_ref(), item.is_submenu())),
+            |text| measure_text_width(window, text, TAB_FONT_FAMILY, MENU_FONT_SIZE),
+        );
+        let right_width = titlebar_right_width(
+            default_window_buttons(true).len(),
+            window_button_size_for(size_mode),
+            0.0,
+        );
+        let titlebar_height = titlebar_height_for(size_mode);
+        let entity = cx.entity();
+
+        div()
+            .id("console-menu-dismiss")
+            .absolute()
+            .inset_0()
+            .on_click({
+                let entity = entity.clone();
+                move |_, _, cx| {
+                    entity.update(cx, |this, cx| {
+                        this.menu_open = false;
+                        this.menu_submenu = None;
+                        cx.notify();
+                    });
+                }
+            })
+            .child(
+                div()
+                    .absolute()
+                    .top(px((titlebar_height - 1.0) as f32))
+                    .right(px((right_width - menu_width) as f32))
+                    .child(
+                        TitlebarMenu::new("console-titlebar-menu")
+                            .items(items)
+                            .open_submenu(self.menu_submenu)
+                            // 菜单钮在窗口右端：子菜单向左展开，避免出界。
+                            .submenu_left(true)
+                            .on_hover_item({
+                                let entity = entity.clone();
+                                move |index, _, cx| {
+                                    let next = (index == SUBMENU_THEME).then_some(SUBMENU_THEME);
+                                    entity.update(cx, |this, cx| {
+                                        if this.menu_submenu != next {
+                                            this.menu_submenu = next;
+                                            cx.notify();
+                                        }
+                                    });
+                                }
+                            })
+                            .on_close_submenu({
+                                let entity = entity.clone();
+                                move |_, cx| {
+                                    entity.update(cx, |this, cx| {
+                                        if this.menu_submenu.take().is_some() {
+                                            cx.notify();
+                                        }
+                                    });
+                                }
+                            })
+                            .on_item({
+                                let entity = entity.clone();
+                                move |action, _, cx| {
+                                    if action == ACTION_QUIT {
+                                        cx.quit();
+                                        return;
+                                    }
+                                    entity.update(cx, |this, cx| {
+                                        this.menu_open = false;
+                                        this.menu_submenu = None;
+                                        match action {
+                                            ACTION_SETTINGS => this.settings_open = true,
+                                            ACTION_LIGHT => {
+                                                dtk_gpui::theme::DtkTheme::set_color_type(
+                                                    cx,
+                                                    dtk_gpui::theme::ColorType::Light,
+                                                );
+                                            }
+                                            ACTION_DARK => {
+                                                dtk_gpui::theme::DtkTheme::set_color_type(
+                                                    cx,
+                                                    dtk_gpui::theme::ColorType::Dark,
+                                                );
+                                            }
+                                            _ => {}
+                                        }
+                                        cx.notify();
+                                    });
+                                }
+                            }),
+                    ),
+            )
+    }
+
+    /// The overlay for the active DTK dialog, if any.
+    fn render_modal(
+        &self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui_kit::AnyElement> {
+        let modal = self.modal.clone()?;
+        let entity = cx.entity();
+        let writer = self.writer.clone();
+        let close = {
+            let entity = entity.clone();
+            move |_: &ClickEvent, _: &mut Window, cx: &mut gpui_kit::App| {
+                entity.update(cx, |this, cx| {
+                    this.modal = None;
+                    cx.notify();
+                });
+            }
+        };
+
+        let dialog = match modal {
+            ModalState::AuthRequest { fingerprint } => {
+                let allow_entity = entity.clone();
+                let allow_fingerprint = fingerprint.clone();
+                let allow_writer = writer.clone();
+                let desc = self.auth_desc.clone();
+                Dialog::new("console-auth-dialog")
+                    .icon(DtkIcon::from_theme("dialog-warning").size(px(24.)))
+                    .title("远程设备请求连接")
+                    .message(format!(
+                        "指纹 {}。确认后该设备可向本机发送键鼠事件；指纹仅在此次核对。",
+                        short_fingerprint(&fingerprint)
+                    ))
+                    .content(line_edit(&desc, cx).w_full())
+                    .button(DialogButton::new("auth-ignore", "忽略").on_click(close.clone()))
+                    .button(
+                        DialogButton::recommend("auth-allow", "允许连接")
+                            .default_button()
+                            .on_click(move |_, _, cx| {
+                                let desc = desc.read(cx).value().trim().to_string();
+                                let desc = if desc.is_empty() {
+                                    "已授权设备".to_string()
+                                } else {
+                                    desc
+                                };
+                                if let Some(writer) = &allow_writer {
+                                    writer.send(FrontendRequest::AuthorizeKey(
+                                        desc,
+                                        allow_fingerprint.clone(),
+                                    ));
+                                }
+                                allow_entity.update(cx, |this, cx| {
+                                    this.modal = None;
+                                    cx.notify();
+                                });
+                            }),
+                    )
+                    .on_close(close)
+            }
+            ModalState::AccessPassword { addr } => {
+                let submit_entity = entity.clone();
+                let submit_writer = writer.clone();
+                let password = self.auth_password.clone();
+                Dialog::new("console-password-dialog")
+                    .icon(DtkIcon::from_theme("dialog-information").size(px(24.)))
+                    .title("对方需要访问密码")
+                    .message(format!(
+                        "设备 {addr} 开启了访问密码。输入后本次会话放行；不落入对方的持久授权。"
+                    ))
+                    .content(line_edit(&password, cx).w_full())
+                    .button(DialogButton::new("password-cancel", "取消").on_click(close.clone()))
+                    .button(
+                        DialogButton::recommend("password-ok", "发送密码")
+                            .default_button()
+                            .on_click(move |_, _, cx| {
+                                let password = password.read(cx).value().to_string();
+                                if !password.is_empty() {
+                                    if let Some(writer) = &submit_writer {
+                                        writer.send(FrontendRequest::SubmitAccessPassword {
+                                            addr,
+                                            password,
+                                        });
+                                    }
+                                }
+                                submit_entity.update(cx, |this, cx| {
+                                    this.modal = None;
+                                    cx.notify();
+                                });
+                            }),
+                    )
+                    .on_close(close)
+            }
+            ModalState::Confirm {
+                title,
+                message,
+                ok_text,
+                danger,
+                action,
+            } => {
+                let ok_entity = entity.clone();
+                let ok_writer = writer.clone();
+                let cancel = DialogButton::new("confirm-cancel", "取消").on_click(close.clone());
+                let ok = if danger {
+                    DialogButton::warning("confirm-ok", ok_text)
+                } else {
+                    DialogButton::recommend("confirm-ok", ok_text)
+                }
+                .default_button()
+                .on_click(move |_, _, cx| {
+                    if let Some(writer) = &ok_writer {
+                        match &action {
+                            ConfirmAction::RemoveDevice(handle) => {
+                                writer.send(FrontendRequest::Delete(*handle));
+                            }
+                            ConfirmAction::RevokeKey(fingerprint) => writer
+                                .send(FrontendRequest::RemoveAuthorizedKey(fingerprint.clone())),
+                            ConfirmAction::RevokeAll(fingerprints) => {
+                                for fingerprint in fingerprints {
+                                    writer.send(FrontendRequest::RemoveAuthorizedKey(
+                                        fingerprint.clone(),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    ok_entity.update(cx, |this, cx| {
+                        this.modal = None;
+                        cx.notify();
+                    });
+                });
+                Dialog::new("console-confirm-dialog")
+                    .icon(
+                        DtkIcon::from_theme(if danger {
+                            "dialog-warning"
+                        } else {
+                            "dialog-information"
+                        })
+                        .size(px(24.)),
+                    )
+                    .title(title)
+                    .message(message)
+                    .button(cancel)
+                    .button(ok)
+                    .on_close(close)
+            }
+        };
+
+        Some(
+            div()
+                .id("console-modal")
+                .test_support()
+                .absolute()
+                .inset_0()
+                .bg(rgba(0x0000_0055))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(dialog)
+                .into_any_element(),
+        )
     }
 
     fn render_device_panel(
@@ -1015,19 +1290,20 @@ impl Console {
         visible: &[DeviceEntry],
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let muted = cx.theme().muted_foreground;
+        let p = cx.dtk_palette().clone();
+        let line = fg_overlay(&p, 0.1).to_hsla();
         v_flex()
-            .w_72()
+            .w(px(288.))
             .flex_shrink_0()
             .min_h_0()
             .border_r_1()
-            .border_color(cx.theme().border)
+            .border_color(line)
             .child(
-                div().p_2().child(
-                    Input::new(&self.search)
-                        .small()
-                        .prefix(Icon::new(IconName::Search).small().text_color(muted)),
-                ),
+                div()
+                    .px(px(12.))
+                    .pt(px(12.))
+                    .pb(px(6.))
+                    .child(search_edit(&self.search, cx).w_full()),
             )
             .child(self.render_device_list(visible, cx))
             .child(self.render_self_bar(cx))
@@ -1038,8 +1314,8 @@ impl Console {
         visible: &[DeviceEntry],
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let muted = cx.theme().muted_foreground;
-        let mut body = v_flex().p_2().gap_1();
+        let p = cx.dtk_palette().clone();
+        let mut body = v_flex().py(px(4.));
         if self.clients.is_empty() {
             body = body.child(self.render_empty_list(cx).into_any_element());
         } else if visible.is_empty() {
@@ -1048,27 +1324,27 @@ impl Console {
             body = body
                 .child(
                     div()
-                        .px_1()
-                        .py_1()
-                        .text_xs()
-                        .text_color(muted)
+                        .px(px(16.))
+                        .py(px(4.))
+                        .text_size(px(12.))
+                        .text_color(p.text_tips().to_hsla())
                         .child("无匹配设备"),
                 )
                 .child(
                     div()
-                        .px_1()
-                        .text_xs()
-                        .text_color(muted)
+                        .px(px(16.))
+                        .text_size(px(12.))
+                        .text_color(p.text_tips().to_hsla())
                         .child("输入对方 IP 回车，可直接发起连接。"),
                 );
         } else {
             body = body
                 .child(
                     div()
-                        .px_1()
-                        .py_1()
-                        .text_xs()
-                        .text_color(muted)
+                        .px(px(16.))
+                        .py(px(4.))
+                        .text_size(px(12.))
+                        .text_color(p.text_tips().to_hsla())
                         .child(format!("局域网 · {}", visible.len())),
                 )
                 .children(
@@ -1082,38 +1358,52 @@ impl Console {
             .id("device-list")
             .flex_1()
             .min_h_0()
+            .overflow_hidden()
             .overflow_y_scroll()
             .child(body)
     }
 
     fn render_empty_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let muted = cx.theme().muted_foreground;
         div()
-            .px_3()
-            .py_4()
-            .text_sm()
-            .text_color(muted)
+            .px(px(16.))
+            .py(px(24.))
+            .text_size(px(14.))
+            .text_color(cx.dtk_palette().text_tips().to_hsla())
             .child("未发现设备。可在上方输入 IP 回车发起直连。")
     }
 
     fn render_device_row(&self, entry: &DeviceEntry, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = cx.dtk_palette().clone();
+        let dark = cx.dtk_is_dark();
         let handle = entry.handle;
         let selected = self.selected == Some(handle);
         let online = entry.online();
         let name = entry.name();
         let addr = entry.addr_label();
+        let fg = if selected {
+            p.highlighted_text().to_hsla()
+        } else {
+            p.window_text().to_hsla()
+        };
+        let sub = if selected {
+            p.highlighted_text().to_hsla()
+        } else {
+            p.text_tips().to_hsla()
+        };
+        let hover = item_background_hover(p.item_background(), dark).to_hsla();
 
         h_flex()
             .id(("device-row", handle))
             .test_support()
+            .mx(px(8.))
+            .h(px(56.))
+            .px(px(10.))
+            .gap(px(10.))
             .items_center()
-            .gap_2()
-            .px_2()
-            .py_1p5()
-            .rounded_md()
-            .text_sm()
-            .when(selected, |row| row.bg(cx.theme().secondary))
-            .hover(|row| row.bg(cx.theme().secondary_hover))
+            .rounded(px(8.))
+            .cursor_pointer()
+            .when(selected, |row| row.bg(p.highlight().to_hsla()))
+            .when(!selected, |row| row.hover(move |s| s.bg(hover)))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.selected = Some(handle);
                 cx.notify();
@@ -1130,48 +1420,53 @@ impl Console {
             )
             .child(
                 h_flex()
-                    .size_7()
+                    .size(px(34.))
                     .flex_shrink_0()
-                    .rounded_md()
-                    .bg(cx.theme().secondary)
-                    .when(selected, |box_| box_.bg(cx.theme().background))
+                    .rounded(px(8.))
+                    .bg(if selected {
+                        p.base().to_hsla()
+                    } else {
+                        p.obvious_background().to_hsla()
+                    })
                     .items_center()
                     .justify_center()
                     .child(
-                        Icon::new(IconName::Monitor)
-                            .small()
-                            .text_color(cx.theme().secondary_foreground),
+                        DtkIcon::from_theme("computer")
+                            .size(px(20.))
+                            .color(if selected {
+                                p.highlight().to_hsla()
+                            } else {
+                                p.text().to_hsla()
+                            }),
                     ),
             )
             .child(
                 v_flex()
                     .flex_1()
-                    .min_w_0()
+                    .min_w(px(0.))
+                    .gap(px(2.))
                     .child(
                         h_flex()
                             .items_center()
-                            .gap_1p5()
+                            .gap(px(6.))
                             .child(self.render_presence_dot(online, entry, cx))
                             .child(
                                 div()
-                                    .text_color(if online {
-                                        cx.theme().foreground
-                                    } else {
-                                        cx.theme().muted_foreground
-                                    })
+                                    .text_size(px(16.))
+                                    .text_color(fg)
                                     .truncate()
                                     .child(name),
                             ),
                     )
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
+                            .text_size(px(12.))
+                            .text_color(sub)
                             .truncate()
                             .child(addr),
                     ),
             )
-            .child(self.render_row_tail(entry, cx))
+            .child(self.render_row_tail(entry, selected, online, cx))
     }
 
     /// Row status dot: green online, amber parked at the authorization
@@ -1183,14 +1478,15 @@ impl Console {
         entry: &DeviceEntry,
         cx: &mut Context<Self>,
     ) -> Div {
+        let p = cx.dtk_palette().clone();
         let color = if online {
-            cx.theme().success
+            success_color(cx)
         } else if self.awaiting_authorization(entry) {
-            cx.theme().warning
+            p.text_warning().to_hsla()
         } else if entry.state.resolving || self.dial_in_flight(entry) {
-            cx.theme().accent
+            p.highlight().to_hsla()
         } else {
-            cx.theme().muted_foreground
+            p.placeholder_text().to_hsla()
         };
         presence_dot(color)
     }
@@ -1198,11 +1494,24 @@ impl Console {
     /// Right-aligned row tail: the live latency for an online device,
     /// the interim state word otherwise (design keeps the pill out of
     /// the list; the dot carries the state).
-    fn render_row_tail(&self, entry: &DeviceEntry, cx: &mut Context<Self>) -> Div {
-        let mono = cx.theme().mono_font_family.clone();
-        let muted = cx.theme().muted_foreground;
-        let mut tail = div().flex_shrink_0().text_xs();
-        if entry.online() {
+    fn render_row_tail(
+        &self,
+        entry: &DeviceEntry,
+        selected: bool,
+        online: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let p = cx.dtk_palette().clone();
+        let muted = if selected {
+            p.highlighted_text().to_hsla()
+        } else {
+            p.text_tips().to_hsla()
+        };
+        let mut tail = div()
+            .flex_shrink_0()
+            .text_size(px(12.))
+            .font_family(MONO_FONT);
+        if online {
             // Transport first (UDP/TCP is the post-fallback question a
             // user asks), latency second when the session measured one.
             let latency = latency_label(&entry.state);
@@ -1213,9 +1522,15 @@ impl Console {
                 Some(kind) => transport_live_label(kind).to_string(),
                 None => latency.to_string(),
             };
-            tail = tail.text_color(muted).font_family(mono).child(label);
+            tail = tail.text_color(muted).child(label);
         } else if self.awaiting_authorization(entry) {
-            tail = tail.text_color(cx.theme().warning).child("待认证");
+            tail = tail
+                .text_color(if selected {
+                    p.highlighted_text().to_hsla()
+                } else {
+                    p.text_warning().to_hsla()
+                })
+                .child("待认证");
         } else if entry.state.resolving || self.dial_in_flight(entry) {
             tail = tail.text_color(muted).child("连接中");
         }
@@ -1226,14 +1541,15 @@ impl Console {
     /// authorization gate, then dialing (DNS or the direct-connect
     /// retry loop), then offline.
     fn status_chip(&self, entry: &DeviceEntry, cx: &mut Context<Self>) -> (&'static str, Hsla) {
+        let p = cx.dtk_palette();
         if entry.online() {
-            ("在线", cx.theme().success)
+            ("在线", success_color(cx))
         } else if self.awaiting_authorization(entry) {
-            ("待认证", cx.theme().warning)
+            ("待认证", p.text_warning().to_hsla())
         } else if entry.state.resolving || self.dial_in_flight(entry) {
-            ("连接中", cx.theme().muted_foreground)
+            ("连接中", p.highlight().to_hsla())
         } else {
-            ("离线", cx.theme().muted_foreground)
+            ("离线", p.text_tips().to_hsla())
         }
     }
 
@@ -1262,71 +1578,84 @@ impl Console {
     /// device's name plus a `本机 · fp …` subtitle and the settings
     /// gear.
     fn render_self_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let muted = cx.theme().muted_foreground;
-        let mono = cx.theme().mono_font_family.clone();
-        let accent = cx.theme().accent;
+        let p = cx.dtk_palette().clone();
         let subtitle = match &self.self_fingerprint {
             Some(fp) => format!("本机 · fp {}", short_self_fingerprint(fp)),
             None => "本机".to_string(),
         };
+        let line = fg_overlay(&p, 0.1).to_hsla();
+        let settings_icon = DtkIcon::from_theme("preferences-system").size(px(18.));
+
         h_flex()
             .items_center()
-            .gap_2()
-            .px_3()
-            .py_2()
+            .gap(px(10.))
+            .px(px(12.))
+            .py(px(10.))
             .border_t_1()
-            .border_color(cx.theme().border)
+            .border_color(line)
             .flex_shrink_0()
             .child(
                 h_flex()
-                    .size_8()
+                    .size(px(38.))
                     .flex_shrink_0()
-                    .rounded_md()
-                    .bg(accent.opacity(0.12))
+                    .rounded(px(8.))
+                    .bg(p.highlight().to_hsla().opacity(0.12))
                     .items_center()
                     .justify_center()
-                    .child(Icon::new(IconName::Monitor).small().text_color(accent)),
+                    .child(
+                        DtkIcon::from_theme("computer")
+                            .size(px(22.))
+                            .color(p.highlight().to_hsla()),
+                    ),
             )
             .child(
                 v_flex()
                     .flex_1()
-                    .min_w_0()
-                    .child(div().text_sm().truncate().child(self.self_hostname.clone()))
+                    .min_w(px(0.))
+                    .gap(px(1.))
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(muted)
-                            .font_family(mono)
+                            .text_size(px(15.))
+                            .truncate()
+                            .child(self.self_hostname.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(p.text_tips().to_hsla())
+                            .font_family(MONO_FONT)
                             .truncate()
                             .child(subtitle),
                     ),
             )
             .child(
-                Button::new("open-settings")
-                    .icon(Icon::new(IconName::Settings))
-                    .ghost()
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                IconButton::new("open-settings", settings_icon).on_click(cx.listener(
+                    |this, _: &ClickEvent, _, cx| {
                         this.settings_open = true;
                         cx.notify();
-                    })),
+                    },
+                )),
             )
     }
 
     fn render_detail_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
         v_flex()
             .flex_1()
-            .min_w_0()
+            .min_w(px(0.))
             .min_h_0()
             .child(self.render_detail(cx))
             .child(self.render_layout_canvas(cx))
     }
 
     /// Status bar (design v2.2's `.mh-statusbar`): identity + backends
-    /// on the left, device count, the cloud placeholder and the log /
-    /// settings buttons on the right.
+    /// on the left, device count, the cloud placeholder and the log
+    /// button on the right.
     fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let muted = cx.theme().muted_foreground;
-        let status_text = move |text: SharedString| div().text_xs().text_color(muted).child(text);
+        let p = cx.dtk_palette().clone();
+        let line = fg_overlay(&p, 0.1).to_hsla();
+        let muted = p.text_tips().to_hsla();
+        let status_text =
+            move |text: SharedString| div().text_size(px(12.)).text_color(muted).child(text);
         let capture_on = bool::from(self.capture);
         let emulation_on = bool::from(self.emulation);
         let backend = self
@@ -1335,18 +1664,25 @@ impl Console {
             .unwrap_or("自动")
             .to_string();
 
-        StatusBar::new()
+        h_flex()
+            .h(px(36.))
             .flex_shrink_0()
-            .left(presence_dot(if self.is_connected() {
-                cx.theme().success
+            .items_center()
+            .gap(px(10.))
+            .px(px(14.))
+            .border_t_1()
+            .border_color(line)
+            .bg(p.window().to_hsla())
+            .child(presence_dot(if self.is_connected() {
+                success_color(cx)
             } else {
-                cx.theme().muted_foreground
+                p.placeholder_text().to_hsla()
             }))
-            .left(status_text(self.self_hostname.clone()))
+            .child(status_text(self.self_hostname.clone()))
             // The design's status bar is a connected-state mock; the
             // disconnected reason still needs a home (D27③), so it
             // replaces the port segment while the feed is down.
-            .left(if self.is_connected() {
+            .child(if self.is_connected() {
                 status_text(match (self.port, &self.port_error) {
                     (0, None) => "端口未就绪".into(),
                     (port, None) => format!(":{port}").into(),
@@ -1355,12 +1691,12 @@ impl Console {
                 .into_any_element()
             } else {
                 div()
-                    .text_xs()
-                    .text_color(cx.theme().danger)
+                    .text_size(px(12.))
+                    .text_color(p.text_warning().to_hsla())
                     .child(self.feed_label())
                     .into_any_element()
             })
-            .left(status_text(
+            .child(status_text(
                 format!(
                     "仿真 {}{} · 捕获 {}",
                     backend,
@@ -1369,43 +1705,58 @@ impl Console {
                 )
                 .into(),
             ))
-            .right(status_text(
+            .child(div().flex_1())
+            .child(status_text(
                 format!("设备 {} 台", self.clients.len()).into(),
             ))
-            .right(
+            .child(
                 h_flex()
                     .items_center()
-                    .gap_1p5()
-                    .child(presence_dot(muted))
+                    .gap(px(6.))
+                    .child(presence_dot(p.placeholder_text().to_hsla()))
                     .child(status_text("云服务未配置".into())),
             )
-            .right(
-                Button::new("toggle-debug-log")
-                    .icon(Icon::new(IconName::Bug))
-                    .ghost()
-                    .small()
-                    .selected(self.debug_open)
-                    .toggled(self.debug_open)
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.set_debug_open(!this.debug_open, cx);
-                    })),
+            .child(
+                IconButton::new(
+                    "toggle-debug-log",
+                    DtkIcon::from_theme("debug-run").size(px(16.)),
+                )
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.set_debug_open(!this.debug_open, cx);
+                })),
             )
     }
 }
 
 /// Small rounded label, design v2.2's `.mh-badge`: soft tinted
 /// background with a matching foreground.
-fn chip(label: &'static str, bg: Hsla, fg: Hsla) -> Div {
+pub(super) fn chip(label: impl Into<SharedString>, bg: Hsla, fg: Hsla) -> Div {
     h_flex()
-        .h_5()
-        .px_2()
+        .h(px(20.))
+        .px(px(8.))
         .items_center()
-        .rounded_full()
-        .text_xs()
+        .rounded(px(10.))
+        .text_size(px(12.))
         .bg(bg)
         .text_color(fg)
         .flex_shrink_0()
-        .child(label.to_string())
+        .child(label.into())
+}
+
+/// DTK has no semantic green role; the online dot keeps the design's
+/// green but stays legible in both color types.
+pub(super) fn success_color(cx: &gpui_kit::App) -> Hsla {
+    if cx.dtk_is_dark() {
+        rgba(0x2F_D1_5A_FF).into()
+    } else {
+        rgba(0x00_A3_2E_FF).into()
+    }
+}
+
+/// A 10% foreground overlay over the window, DTK's standard separator
+/// (`fg_overlay` from `widgets::window`).
+pub(super) fn fg_overlay(p: &dtk_gpui::theme::Palette, alpha: f64) -> dtk_gpui::theme::DtkColor {
+    dtk_gpui::widgets::fg_overlay(p, alpha)
 }
 
 /// Whether any configured client listing `ip` is currently alive.
@@ -1415,19 +1766,19 @@ fn ip_alive<'a>(clients: impl Iterator<Item = &'a DeviceEntry>, ip: IpAddr) -> b
         .any(|entry| entry.online())
 }
 
-fn presence_dot(color: Hsla) -> Div {
-    div().size_2().rounded_full().bg(color).flex_shrink_0()
+pub(super) fn presence_dot(color: Hsla) -> Div {
+    div().size(px(8.)).rounded_full().bg(color).flex_shrink_0()
 }
 
 /// First byte groups of a colon-hex fingerprint, for dialog copy where
 /// the full string would overwhelm the layout.
-fn short_fingerprint(fp: &str) -> &str {
+pub(super) fn short_fingerprint(fp: &str) -> &str {
     fp.get(..20).unwrap_or(fp)
 }
 
 /// The self-bar fingerprint hint, design v2.2's `fp 77:b1:77…9a:2e`:
 /// first three hex groups, ellipsis, last group.
-fn short_self_fingerprint(fp: &str) -> String {
+pub(super) fn short_self_fingerprint(fp: &str) -> String {
     let groups: Vec<&str> = fp.split(':').collect();
     match groups.as_slice() {
         [a, b, c, .., last] if groups.len() > 4 => format!("{a}:{b}:{c}…{last}"),
@@ -1452,8 +1803,48 @@ fn parse_direct_address(query: &str) -> Option<(IpAddr, u16)> {
     host.parse::<IpAddr>().ok().map(|ip| (ip, port))
 }
 
+/// Titlebar menu actions.
+const ACTION_SETTINGS: usize = 10;
+const ACTION_LIGHT: usize = 11;
+const ACTION_DARK: usize = 12;
+const ACTION_QUIT: usize = 20;
+/// 「主题」在顶级菜单中的下标（唯一带子菜单的项）。
+const SUBMENU_THEME: usize = 1;
+
+/// DTK 应用惯例的标题栏菜单：设置、主题 ›（浅色 / 深色）、退出。
+fn menu_items(cx: &gpui_kit::App) -> Vec<TitlebarMenuItem> {
+    let dark = cx.dtk_is_dark();
+    vec![
+        TitlebarMenuItem::new("设置").action(ACTION_SETTINGS),
+        TitlebarMenuItem::new("主题").children(vec![
+            TitlebarMenuItem::new("浅色")
+                .action(ACTION_LIGHT)
+                .checked(!dark),
+            TitlebarMenuItem::new("深色")
+                .action(ACTION_DARK)
+                .checked(dark),
+        ]),
+        TitlebarMenuItem::new("退出")
+            .separator_before()
+            .action(ACTION_QUIT),
+    ]
+}
+
 impl Render for Console {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Keep each scroll position tied to what the user is looking
+        // at: a device switch (or entering/leaving the editor) and a
+        // settings tab switch both start the new content at the top.
+        let detail_key = self.selected.map(|handle| (handle, self.editing(handle)));
+        if self.detail_scroll_key != detail_key {
+            self.detail_scroll_key = detail_key;
+            self.detail_scroll.set_offset(point(px(0.), px(0.)));
+        }
+        if self.settings_scroll_tab != Some(self.settings_tab) {
+            self.settings_scroll_tab = Some(self.settings_tab);
+            self.settings_scroll.set_offset(point(px(0.), px(0.)));
+        }
+
         // Expire authorization knocks the daemon stopped refreshing:
         // the peer gave up or the dialog was declined. Demo mode has no
         // daemon to re-fire its scripted knock, so it stays fresh.
@@ -1476,23 +1867,13 @@ impl Render for Console {
                 .collect()
         };
         let resize_zones = window_deco::resize_zone_overlay(window).map(|e| e.into_any_element());
-        let client_decorated = matches!(
-            window.window_decorations(),
-            gpui_kit::Decorations::Client { .. }
-        );
-        self.render_shell(&visible, resize_zones, client_decorated, cx)
+        let maximized = window_is_screen_filled(window, cx);
+        WindowFrame::new(
+            "console-window",
+            self.render_shell(&visible, resize_zones, maximized, window, cx),
+        )
+        .top_level()
     }
-}
-
-/// Whether the console must paint its own minimize/maximize/close.
-///
-/// `gpui-component`'s `TitleBar` already appends its `WindowControls`
-/// under client-side decorations — drawing ours as well stacks two sets.
-/// Our set survives only for the X11 fallback: gpui chose server
-/// decorations and [`window_deco::strip_server_frame`] actually removed
-/// the WM title bar, so no other controls are left.
-fn needs_own_window_controls(client_decorated: bool) -> bool {
-    !client_decorated && window_deco::server_frame_stripped()
 }
 
 #[cfg(test)]
@@ -1524,11 +1905,6 @@ mod tests {
 
         let idle = DeviceEntry::new(0, ClientConfig::default(), ClientState::default());
         assert!(!idle.online());
-    }
-
-    #[test]
-    fn client_decorations_defer_window_controls_to_title_bar() {
-        assert!(!needs_own_window_controls(true));
     }
 
     #[test]

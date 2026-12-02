@@ -6,23 +6,23 @@
 //!
 //! They drive the real `Console` view in a test window and assert on
 //! observed elements (the `.test_support()` markers on the exercised
-//! elements are inert without the feature). gpui-kit's own
-//! `test-support` is deliberately avoided — see `[features]` in
-//! Cargo.toml for the resolution conflict — so the small harness below
-//! re-creates the needed pieces of gpui-kit's `test` module from
-//! public `gpui` window APIs and `gpui-base` observation.
+//! elements are inert without the feature). The DTK stack pins
+//! gpui-kit's `test-support`; the small harness below re-creates the
+//! needed pieces from the public gpui window APIs and gpui-base
+//! observation.
 
+use dtk_gpui::icons::DtkIconState;
+use dtk_gpui::theme::{ColorType, DtkTheme, SizeMode};
 use gpui::TestAppContext;
 use gpui_kit::base::test_support::{self, ElementSnapshot};
-use gpui_kit::component::WindowExt;
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Bounds, ElementId, Entity, InputEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Point, Size, Window, WindowBounds, WindowOptions,
-    px,
+    AnyWindowHandle, App, AppContext as _, Bounds, ElementId, Entity, InputEvent as _, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Point, Size, Window, WindowBackgroundAppearance,
+    WindowBounds, WindowDecorations, WindowOptions, px,
 };
 
-use super::Console;
 use super::logbar::LogSink;
+use super::{Console, ModalState};
 use crate::ipc::FeedEvent;
 use hopdeck_ipc::{ClientConfig, ClientState, FrontendEvent, IncomingPeerConfig, RemoteHostState};
 
@@ -96,6 +96,8 @@ fn click(window: &mut Window, id: ElementId, cx: &mut App) {
 fn open_console(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<Console>) {
     cx.update(|cx| {
         gpui_kit::init(cx);
+        DtkTheme::init_with_size_mode(cx, ColorType::Light, SizeMode::Normal);
+        DtkIconState::init(cx);
         let bounds = Bounds {
             origin: Point::default(),
             size: Size {
@@ -103,15 +105,23 @@ fn open_console(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<Console>) {
                 height: px(780.),
             },
         };
-        gpui_kit::open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                ..Default::default()
-            },
-            cx,
-            |window, cx| cx.new(|cx| Console::new(window, cx, LogSink::new())),
-        )
-        .expect("open console test window")
+        let mut entity = None;
+        let handle = cx
+            .open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_decorations: Some(WindowDecorations::Client),
+                    window_background: WindowBackgroundAppearance::Transparent,
+                    ..Default::default()
+                },
+                |window, cx| {
+                    let console = cx.new(|cx| Console::new(window, cx, LogSink::new()));
+                    entity = Some(console.clone());
+                    console
+                },
+            )
+            .expect("open console test window");
+        (handle.into(), entity.expect("console entity"))
     })
 }
 
@@ -342,20 +352,14 @@ fn authorizing_elsewhere_closes_the_open_request_dialog(cx: &mut TestAppContext)
     // dismiss it.
     let (window, content) = open_console(cx);
     let fingerprint = "aa:bb".repeat(10);
-    cx.update(|cx| {
+    cx.update_window(window, |_, window, cx| {
         content.update(cx, |console, _| {
-            console.auth_dialog_fingerprint = Some(fingerprint.clone());
+            console.modal = Some(ModalState::AuthRequest {
+                fingerprint: fingerprint.clone(),
+            });
         });
-        // Open through the window handle (not a nested `update_window`)
-        // because the daemon-echo path under test closes the dialog via
-        // the same handle.
-        window
-            .update(cx, |_, window, cx| {
-                window
-                    .open_alert_dialog(cx, |alert, _, _| alert.title("远程设备请求连接").confirm());
-                assert!(window.has_active_dialog(cx), "dialog must be open");
-            })
-            .expect("open dialog");
+        frame(window, cx);
+        require(window, "console-modal".into());
 
         content.update(cx, |console, cx| {
             console.on_feed(
@@ -367,17 +371,15 @@ fn authorizing_elsewhere_closes_the_open_request_dialog(cx: &mut TestAppContext)
                 cx,
             );
             assert!(
-                console.auth_dialog_fingerprint.is_none(),
-                "the tracking field must clear with the dialog"
+                console.modal.is_none(),
+                "authorization made elsewhere must close the dialog"
             );
         });
-        window
-            .update(cx, |_, window, cx| {
-                assert!(
-                    !window.has_active_dialog(cx),
-                    "authorization made elsewhere must close the dialog"
-                );
-            })
-            .expect("inspect dialog state");
-    });
+        frame(window, cx);
+        assert!(
+            snapshot(window, "console-modal".into()).is_none(),
+            "the dialog must be gone from the view tree"
+        );
+    })
+    .unwrap();
 }

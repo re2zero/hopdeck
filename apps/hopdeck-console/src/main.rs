@@ -6,8 +6,11 @@ mod console;
 mod ipc;
 
 use console::Console;
+use dtk_gpui::icons::DtkIconState;
+use dtk_gpui::theme::{ColorType, DtkTheme, SizeMode};
 use gpui_kit::{
-    App, AppContext, Bounds, WindowBounds, WindowOptions, component::TitleBar, point, px, size,
+    App, AppContext, Bounds, TitlebarOptions, WindowBackgroundAppearance, WindowBounds,
+    WindowDecorations, WindowOptions, point, px, size,
 };
 
 /// Mesa's legacy `r600` driver (TeraScale GPUs such as Caicos) corrupts
@@ -42,6 +45,16 @@ fn force_software_gl_on_legacy_radeon() {
 #[cfg(not(target_os = "linux"))]
 fn force_software_gl_on_legacy_radeon() {}
 
+/// Initial DTK color type. DTK itself asks the platform; a standalone
+/// console has no DConfig seam here, so `HOPDECK_CONSOLE_THEME=dark`
+/// overrides the light default (the titlebar menu switches at runtime).
+fn initial_color_type() -> ColorType {
+    match std::env::var("HOPDECK_CONSOLE_THEME").as_deref() {
+        Ok("dark") => ColorType::Dark,
+        _ => ColorType::Light,
+    }
+}
+
 fn main() {
     // The debug log bar's facade capture must exist before any
     // dependency logs: install it ahead of the window.
@@ -54,9 +67,13 @@ fn main() {
     gpui_kit::application()
         // Icon SVGs resolve through the asset source; without this every
         // Icon paints blank (element tree still registers, so tests pass).
-        .with_assets(gpui_kit::assets::AllAssets)
+        .with_assets(gpui_kit::assets::Assets)
         .run(move |cx: &mut App| {
             gpui_kit::init(cx);
+            // DTK look: palette + gpui-kit theme JSON mapping + DCI
+            // icons. `D_DTK_SIZEMODE=1` selects the compact metrics.
+            DtkTheme::init_with_size_mode(cx, initial_color_type(), SizeMode::from_env());
+            DtkIconState::init(cx);
 
             // The console keeps a fixed product height (design D16): content
             // switches must not resize the window. The user may still resize it.
@@ -68,29 +85,40 @@ fn main() {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(960.), px(680.))),
                 app_id: Some("hopdeck-console".into()),
-                // Taskbar / alt-tab identity now that the in-window
-                // title text is gone.
-                titlebar: Some(gpui_kit::TitlebarOptions {
-                    title: Some("HopDeck".into()),
-                    ..TitleBar::title_bar_options()
+                // Taskbar / alt-tab identity; the visible title is drawn
+                // by the DTK titlebar.
+                titlebar: Some(TitlebarOptions {
+                    title: Some(console::WINDOW_TITLE.into()),
+                    appears_transparent: true,
+                    traffic_light_position: None,
                 }),
-                // Client-side decorations: the self-drawn TitleBar is the
-                // only one (公子: 系统标题栏下多了一行空的标题栏，去掉).
-                // Its window buttons (minimize/maximize/close) only
-                // render in this mode.
-                window_decorations: Some(gpui_kit::WindowDecorations::Client),
-                ..TitleBar::window_options()
+                // Client-side decorations: the DTK Titlebar is the only
+                // one. Its window buttons (menu/minimize/maximize/close)
+                // only render in this mode.
+                window_decorations: Some(WindowDecorations::Client),
+                // The rounded DTK shell needs a transparent surface so the
+                // corners outside `WindowFrame`'s radius stay clear.
+                window_background: WindowBackgroundAppearance::Transparent,
+                ..Default::default()
             };
 
-            let (_, console) = gpui_kit::open_window(options, cx, |window, cx| {
-                cx.new(|cx| Console::new(window, cx, log_sink.clone()))
+            // Open directly (`App::open_window`), not through
+            // `gpui_kit::open_window`: the latter wraps the view in
+            // gpui-component's Root, whose WindowBorder adds a second
+            // transparent margin and its own rounded border around the
+            // DTK shell.
+            let mut console_entity = None;
+            cx.open_window(options, |window, cx| {
+                let entity = cx.new(|cx| Console::new(window, cx, log_sink.clone()));
+                console_entity = Some(entity.clone());
+                entity
             })
             .expect("failed to open console window");
+            let console = console_entity.expect("console entity captured");
 
-            // The self-drawn TitleBar is meant to be the only one. On X11
-            // WMs without _GTK_FRAME_EXTENTS support (dde-kwin) gpui falls
-            // back to server decorations anyway; strip the WM frame
-            // ourselves (公子: 隐藏系统标题栏，避免跨系统不一致).
+            // On X11 WMs without _GTK_FRAME_EXTENTS support (dde-kwin
+            // among them) gpui falls back to server decorations; strip the
+            // WM frame ourselves so the DTK titlebar stays the only one.
             console::window_deco::strip_server_frame();
 
             ipc::spawn(cx, console.downgrade());

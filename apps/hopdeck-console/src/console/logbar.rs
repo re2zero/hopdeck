@@ -4,14 +4,16 @@
 //! from the feed/device/placement paths) and the `log` facade output
 //! of the dependency crates, captured by a logger installed at
 //! startup. Toggled from the status-bar bug button and the settings
-//! overlay's 日志 section; the level selector gates only the facade
+//! page's 日志 section; the level selector gates only the facade
 //! capture, journal lines always record what happened.
 
+use dtk_gpui::icons::DtkIcon;
+use dtk_gpui::theme::ActiveDtkTheme;
+use dtk_gpui::widgets::{ButtonBox, ButtonBoxButton, IconButton};
 use gpui_kit::{
-    Context, InteractiveElement, IntoElement, ParentElement, SharedString,
+    ClickEvent, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, TestSupportExt,
-    assets::IconName,
-    component::{ActiveTheme, Icon, Sizable, h_flex, v_flex},
+    component::{h_flex, v_flex},
     div, px,
 };
 use std::collections::VecDeque;
@@ -20,7 +22,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use time::macros::format_description;
 
-use super::Console;
+use super::{Console, MONO_FONT};
 
 /// How many lines the sink keeps before dropping the oldest.
 const LOG_CAP: usize = 400;
@@ -259,7 +261,9 @@ impl Console {
     /// line count) above the scrollable mono body. New lines pin the
     /// view to the bottom; scrolling up while idle stays put.
     pub(super) fn render_log_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let muted = cx.theme().muted_foreground;
+        let p = cx.dtk_palette().clone();
+        let muted = p.text_tips().to_hsla();
+        let line = super::fg_overlay(&p, 0.1).to_hsla();
         let lines = self.log_sink.snapshot();
 
         let body = div()
@@ -269,14 +273,14 @@ impl Console {
             .min_h_0()
             .overflow_y_scroll()
             .track_scroll(&self.log_scroll)
-            .px_3()
-            .py_1()
-            .font_family(cx.theme().mono_font_family.clone())
-            .text_xs()
+            .px(px(12.))
+            .py(px(4.))
+            .font_family(MONO_FONT)
+            .text_size(px(12.))
             .children(lines.iter().map(|entry| {
                 let color = self.log_level_color(entry.level, cx);
                 h_flex()
-                    .gap_2()
+                    .gap(px(8.))
                     .child(
                         div()
                             .flex_shrink_0()
@@ -291,8 +295,8 @@ impl Console {
                     )
                     .child(
                         div()
-                            .min_w_0()
-                            .text_color(cx.theme().foreground)
+                            .min_w(px(0.))
+                            .text_color(p.window_text().to_hsla())
                             .child(entry.message.clone()),
                     )
             }));
@@ -305,41 +309,55 @@ impl Console {
         }
 
         v_flex()
-            .h(px(128.))
+            .h(px(160.))
             .flex_shrink_0()
             .border_t_1()
-            .border_color(cx.theme().border)
+            .border_color(line)
+            .bg(p.base().to_hsla())
             .child(
                 h_flex()
                     .items_center()
-                    .gap_2()
-                    .px_3()
-                    .py_1()
+                    .gap(px(8.))
+                    .px(px(12.))
+                    .py(px(4.))
                     .border_b_1()
-                    .border_color(cx.theme().border)
-                    .text_xs()
+                    .border_color(line)
+                    .text_size(px(12.))
                     .text_color(muted)
-                    .child(Icon::new(IconName::Bug).small())
-                    .child(div().text_color(cx.theme().foreground).child("调试日志"))
-                    .child(format!("HOPDECK_CONSOLE_LOG={}", self.log_level.name()))
+                    .child(DtkIcon::from_theme("debug-run").size(px(14.)).color(muted))
                     .child(
-                        h_flex()
-                            .ml_auto()
-                            .gap_2()
-                            .child(format!("{} 行", lines.len())),
+                        div()
+                            .text_color(p.window_text().to_hsla())
+                            .child("调试日志"),
+                    )
+                    .child(format!("HOPDECK_CONSOLE_LOG={}", self.log_level.name()))
+                    .child(div().flex_1())
+                    .child(format!("{} 行", lines.len()))
+                    .child(
+                        IconButton::new(
+                            "close-log-bar",
+                            DtkIcon::from_theme("window-close")
+                                .size(px(14.))
+                                .color(muted),
+                        )
+                        .on_click(cx.listener(
+                            |this, _: &ClickEvent, _, cx| {
+                                this.set_debug_open(false, cx);
+                            },
+                        )),
                     ),
             )
             .child(body)
     }
 
     fn log_level_color(&self, level: LogLevel, cx: &mut Context<Self>) -> gpui_kit::Hsla {
-        let theme = cx.theme();
+        let p = cx.dtk_palette();
         match level {
-            LogLevel::Error => theme.danger,
-            LogLevel::Warn => theme.warning,
-            LogLevel::Info => theme.accent,
-            LogLevel::Ok => theme.success,
-            LogLevel::Debug | LogLevel::Trace => theme.muted_foreground,
+            LogLevel::Error => p.text_warning().to_hsla(),
+            LogLevel::Warn => p.text_warning().to_hsla(),
+            LogLevel::Info => p.highlight().to_hsla(),
+            LogLevel::Ok => super::success_color(cx),
+            LogLevel::Debug | LogLevel::Trace => p.text_tips().to_hsla(),
         }
     }
 
@@ -350,7 +368,7 @@ impl Console {
         let entity = cx.entity();
 
         v_flex()
-            .gap_2()
+            .gap(px(8.))
             .child(self.render_edit_card(
                 "调试日志",
                 "在窗口底部显示事件日志",
@@ -366,17 +384,25 @@ impl Console {
     }
 
     fn render_level_buttons(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut row = h_flex().gap_1();
-        for level in [LogLevel::Info, LogLevel::Debug, LogLevel::Trace] {
-            row = row.child(super::settings::level_button(
-                level,
-                level == self.log_level,
-                cx.listener(move |this, _: &gpui_kit::ClickEvent, _, cx| {
-                    this.set_log_level(level, cx);
-                }),
-            ));
-        }
-        row
+        let levels = [LogLevel::Info, LogLevel::Debug, LogLevel::Trace];
+        let selected = levels
+            .iter()
+            .position(|level| *level == self.log_level)
+            .unwrap_or(0);
+        let entity = cx.entity();
+        ButtonBox::new(
+            "log-levels",
+            vec![
+                ButtonBoxButton::with_label("info", "info"),
+                ButtonBoxButton::with_label("debug", "debug"),
+                ButtonBoxButton::with_label("trace", "trace"),
+            ],
+        )
+        .selected(selected)
+        .on_change(move |index, _, cx| {
+            let level = levels[(*index).min(levels.len() - 1)];
+            entity.update(cx, |this, cx| this.set_log_level(level, cx));
+        })
     }
 
     fn set_log_level(&mut self, level: LogLevel, cx: &mut Context<Self>) {
